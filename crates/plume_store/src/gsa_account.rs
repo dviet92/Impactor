@@ -33,6 +33,14 @@ pub struct GsaAccount {
     /// was never used from one whose week simply ran out.
     #[serde(default)]
     last_install_at: Option<DateTime<Utc>>,
+    /// Which anisette source this account signed in through: `None` for the
+    /// original one (`ani.sidestore.app`, state under `anisette/`), or a named
+    /// profile such as `"windows"` (see `defaults::anisette_config_for` in the
+    /// app). Fixed at sign-in for the same reason as `identity_group`: the
+    /// tokens only work with the identity that obtained them, so an account
+    /// keeps signing through the source it was signed in with.
+    #[serde(default)]
+    anisette_profile: Option<String>,
 }
 
 impl GsaAccount {
@@ -52,6 +60,7 @@ impl GsaAccount {
             added_at: Some(Utc::now()),
             identity_group: None,
             last_install_at: None,
+            anisette_profile: None,
         }
     }
     pub fn email(&self) -> &String {
@@ -89,6 +98,12 @@ impl GsaAccount {
     }
     pub fn set_last_install_at(&mut self, at: Option<DateTime<Utc>>) {
         self.last_install_at = at;
+    }
+    pub fn anisette_profile(&self) -> Option<&str> {
+        self.anisette_profile.as_deref()
+    }
+    pub fn set_anisette_profile(&mut self, profile: Option<String>) {
+        self.anisette_profile = profile;
     }
 }
 

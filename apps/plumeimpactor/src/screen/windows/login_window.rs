@@ -2,7 +2,7 @@ use iced::futures::SinkExt;
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Element, Fill, Task, window};
 use plume_core::auth::{TwoFactorAction, TwoFactorMethod, TwoFactorRequest};
-use plume_core::{AnisetteConfiguration, auth::Account};
+use plume_core::auth::Account;
 use plume_store::{AccountStore, GsaAccount};
 use rust_i18n::t;
 use std::sync::mpsc as std_mpsc;
@@ -474,8 +474,15 @@ impl LoginWindow {
                         }
                     );
 
-                    let anisette_config = AnisetteConfiguration::default()
-                        .set_configuration_path(crate::defaults::get_anisette_path(identity_group));
+                    // Every sign-in, new or repeated, goes through the Windows
+                    // anisette profile: the original source has been refused by
+                    // Apple since 12/10/2026 (-80045). The account is tagged
+                    // with it below so later signing uses the same identity.
+                    let anisette_profile = crate::defaults::SIGN_IN_ANISETTE_PROFILE;
+                    let anisette_config = crate::defaults::anisette_config_for(
+                        Some(anisette_profile),
+                        identity_group,
+                    );
 
                     let account_result = rt.block_on(Account::login(
                         || Ok((email_clone.clone(), password.clone())),
@@ -504,6 +511,7 @@ impl LoginWindow {
                             )) {
                                 Ok(mut gsa) => {
                                     gsa.set_identity_group(identity_group);
+                                    gsa.set_anisette_profile(Some(anisette_profile.to_string()));
                                     Message::LoginSuccess(gsa)
                                 }
                                 Err(e) => Message::LoginFailed(e.to_string()),

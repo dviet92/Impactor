@@ -85,12 +85,33 @@ impl Account {
         // Cached so the caller can be offered an SMS fallback even when a trusted
         // device handled the push. Fetched lazily the first time 2FA is needed.
         let mut trusted_phone_numbers: Vec<TrustedPhoneNumber> = Vec::new();
+        // Whether the code Apple pushed on its own has been asked for already,
+        // after a token request came back -22411. Once is enough: a second
+        // -22411 after a verified code is a real failure, not this quirk.
+        let mut pushed_code_asked = false;
 
         loop {
             match response {
                 LoginState::NeedsDevice2FA => {
                     log::info!("[gsa] password accepted; asking Apple to push a 2FA code to trusted devices");
-                    response = _self.send_2fa_to_devices().await?;
+                    response = match _self.send_2fa_to_devices().await {
+                        Ok(next) => next,
+                        // Since the October 2026 changes Apple often pushes the
+                        // code to trusted devices by itself during sign-in and
+                        // then refuses the explicit push request (401/403). The
+                        // code that already arrived is still the one to enter,
+                        // so ask for it rather than failing the sign-in.
+                        Err(Error::AuthSrpWithMessage(status, message))
+                            if status == 401 || status == 403 =>
+                        {
+                            log::warn!(
+                                "[gsa 2FA push] refused (HTTP {status}: {message}); \
+                                 asking for the code Apple already sent"
+                            );
+                            LoginState::Needs2FAVerification
+                        }
+                        Err(other) => return Err(other),
+                    };
                     if trusted_phone_numbers.is_empty() {
                         if let Ok(extras) = _self.get_auth_extras().await {
                             trusted_phone_numbers = extras.trusted_phone_numbers;
@@ -99,6 +120,11 @@ impl Account {
                 }
                 LoginState::Needs2FAVerification => {
                     log::info!("[gsa] 2FA push sent; waiting for the code to be entered");
+                    if trusted_phone_numbers.is_empty() {
+                        if let Ok(extras) = _self.get_auth_extras().await {
+                            trusted_phone_numbers = extras.trusted_phone_numbers;
+                        }
+                    }
                     let request = TwoFactorRequest {
                         method: TwoFactorMethod::Device,
                         trusted_phone_numbers: trusted_phone_numbers.clone(),
@@ -148,6 +174,27 @@ impl Account {
                     response = _self.login_email_pass_retrying(&username, &password).await?
                 }
                 LoginState::LoggedIn => {
+                    // Apple can finish SRP without saying a second factor is due
+                    // (no `au` in the reply) and still hold the session back
+                    // until the code it pushed to trusted devices is verified:
+                    // the first token request then fails with -22411. Ask for
+                    // that token here, once, while the code entry can still be
+                    // offered -- after this function returns there is nothing
+                    // left to prompt with. Any other outcome is left for the
+                    // caller's own token request to report.
+                    if !pushed_code_asked {
+                        if let Err(Error::AuthSrpWithMessage(-22411, message)) =
+                            _self.get_app_token("com.apple.gs.xcode.auth").await
+                        {
+                            log::info!(
+                                "[gsa] token held back ({message}); asking for the code pushed to trusted devices"
+                            );
+                            pushed_code_asked = true;
+                            response = LoginState::Needs2FAVerification;
+                            continue;
+                        }
+                    }
+
                     log::info!("[gsa] signed in");
                     return Ok(_self);
                 }
@@ -268,6 +315,9 @@ impl Account {
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
         let anisette = self.get_anisette().await;
+        // The agent the anisette provider pairs with its client description,
+        // so the request presents one consistent client.
+        let user_agent = anisette.gsa_user_agent();
 
         let mut gsa_headers = HeaderMap::new();
         gsa_headers.insert(
@@ -277,7 +327,8 @@ impl Account {
         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
         gsa_headers.insert(
             "User-Agent",
-            HeaderValue::from_str(GSA_USER_AGENT).unwrap(),
+            HeaderValue::from_str(&user_agent)
+                .unwrap_or_else(|_| HeaderValue::from_static(GSA_USER_AGENT)),
         );
         gsa_headers.insert(
             "X-MMe-Client-Info",
@@ -292,7 +343,7 @@ impl Account {
         log::info!(
             "[gsa SRP init] user={} ua={:?} client-info={:?} anisette: md-m={} device-id={} md={}",
             redact_email(&username_for_spd),
-            GSA_USER_AGENT,
+            user_agent,
             anisette
                 .get_header("x-mme-client-info")
                 .unwrap_or_else(|_| "<missing>".to_string()),
@@ -402,6 +453,13 @@ impl Account {
                 "secondaryAuth" => Ok(LoginState::NeedsSMS2FA),
                 other => Ok(LoginState::NeedsExtraStep(other.to_string())),
             };
+        }
+
+        // No `au`, but Apple already pushed a code to trusted devices and wants
+        // it verified first (upstream Impactor 321eac4).
+        if status.get("hsc").and_then(|v| v.as_signed_integer()) == Some(409) {
+            log::info!("[gsa] SRP complete with hsc=409; asking for the code pushed to trusted devices");
+            return Ok(LoginState::Needs2FAVerification);
         }
 
         Ok(LoginState::LoggedIn)

@@ -16,6 +16,8 @@ pub mod anisette_headers_provider;
 pub mod store_services_core;
 
 #[cfg(feature = "remote-anisette-v3")]
+mod apple_connection;
+#[cfg(feature = "remote-anisette-v3")]
 pub mod remote_anisette_v3;
 
 #[allow(dead_code)]
@@ -63,10 +65,13 @@ pub enum AnisetteError {
     Anyhow(#[from] anyhow::Error),
 }
 
-/// Proxy for the requests this crate makes to Apple during provisioning.
+/// The user's proxy, as set by the application (through
+/// `plume_core::net::configure`).
 ///
-/// Set by the application (through `plume_core::net::configure`) so that
-/// provisioning leaves from the same address as the sign-in that follows it.
+/// Provisioning no longer goes through it: each round trip to Apple happens
+/// inside the anisette server's time limit, and the extra hop made creating an
+/// identity time out. It is kept here, with [`apply_proxy`], so routing
+/// provisioning through it again is a one-line change.
 static PROXY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 pub fn set_proxy(url: Option<String>) {
@@ -80,6 +85,7 @@ pub fn proxy() -> Option<String> {
 }
 
 /// Routes a client builder through the configured proxy, if any.
+#[allow(dead_code)]
 pub(crate) fn apply_proxy(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::ClientBuilder, reqwest::Error> {
@@ -93,12 +99,36 @@ pub const DEFAULT_ANISETTE_URL: &str = "https://ani.f1sh.me/";
 
 pub const DEFAULT_ANISETTE_URL_V3: &str = "https://ani.sidestore.app";
 
+/// An anisette v3 server whose identities are provisioned as a Windows (iTunes)
+/// client, and which advertises that same client from `/v3/client_info`.
+///
+/// Not used by default any more: sign-ins through it were refused with -22421
+/// and provisioning on it mostly ended in `{"result":"Timeout"}` (October 2026).
+/// The Windows claim now goes through [`DEFAULT_ANISETTE_URL_V3`] instead, with
+/// [`WINDOWS_CLIENT_INFO`] (upstream Impactor 88e0f3c).
+pub const WINDOWS_ANISETTE_URL_V3: &str = "https://ani.jkcoxson.com";
+
+/// The client an identity is provisioned as when a configuration asks for a
+/// Windows claim (see [`AnisetteConfiguration::set_client_info`]).
+///
+/// Since 12 October 2026 Apple refuses a sign-in whose identity was provisioned
+/// claiming a Mac (-80045). Upstream Impactor (321eac4, 88e0f3c) moved
+/// `midStartProvisioning` / `midFinishProvisioning` to this Windows iTunes
+/// client while keeping the Mac `akd` claim for `lookup`.
+pub const WINDOWS_CLIENT_INFO: &str =
+    "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>";
+
 #[derive(Clone, Debug)]
 pub struct AnisetteConfiguration {
     anisette_url: String,
     anisette_url_v3: String,
     configuration_path: PathBuf,
     macos_serial: String,
+    /// Replaces the client the remote server advertises, for provisioning and
+    /// for the `X-Mme-Client-Info` handed on to sign-in. `None` keeps the
+    /// server's own claim, which is what every identity from before profiles
+    /// was provisioned with.
+    client_info: Option<String>,
 }
 
 impl Default for AnisetteConfiguration {
@@ -114,11 +144,30 @@ impl AnisetteConfiguration {
             anisette_url_v3: DEFAULT_ANISETTE_URL_V3.to_string(),
             configuration_path: PathBuf::new(),
             macos_serial: "0".to_string(),
+            client_info: None,
         }
+    }
+
+    pub fn client_info(&self) -> Option<&str> {
+        self.client_info.as_deref()
+    }
+
+    pub fn set_client_info(mut self, client_info: Option<String>) -> AnisetteConfiguration {
+        self.client_info = client_info;
+        self
     }
 
     pub fn anisette_url(&self) -> &String {
         &self.anisette_url
+    }
+
+    pub fn anisette_url_v3(&self) -> &String {
+        &self.anisette_url_v3
+    }
+
+    pub fn set_anisette_url_v3(mut self, anisette_url_v3: String) -> AnisetteConfiguration {
+        self.anisette_url_v3 = anisette_url_v3;
+        self
     }
 
     pub fn configuration_path(&self) -> &PathBuf {
@@ -184,6 +233,7 @@ impl AnisetteHeaders {
                 configuration.anisette_url_v3,
                 configuration.configuration_path.clone(),
                 configuration.macos_serial.clone(),
+                configuration.client_info.clone(),
             ),
         )));
     }

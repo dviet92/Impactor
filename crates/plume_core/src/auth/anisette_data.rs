@@ -23,14 +23,17 @@ const PROVISION_ATTEMPTS: usize = 3;
 /// the way through, and each failure costs nothing but time. Once the identity
 /// exists none of this runs again: later sign-ins on it only fetch headers,
 /// which is one quick request.
-const PROVISION_TIMEOUT_ATTEMPTS: usize = 6;
+const PROVISION_TIMEOUT_ATTEMPTS: usize = 15;
 
-/// Waited between attempts, doubling each time.
+/// Waited between attempts after a refusal, doubling each time.
 const PROVISION_BACKOFF: Duration = Duration::from_secs(3);
 
-/// The same, for a timing-out server: start longer, since coming straight back
-/// to a server that just ran out of time tends to find it no less busy.
-const PROVISION_TIMEOUT_BACKOFF: Duration = Duration::from_secs(5);
+/// Waited between attempts after a timeout, the same every time.
+///
+/// A timeout is a matter of luck with latency, not a busy server to back off
+/// from: waiting 5, 10, 20, 40 seconds only made a new identity slow. Short,
+/// even waits and more tries get through sooner.
+const PROVISION_TIMEOUT_WAIT: Duration = Duration::from_millis(2500);
 
 /// The doubling stops here, so a long run of failures does not turn into a wait
 /// nobody would sit through.
@@ -46,6 +49,11 @@ const PROVISION_BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// agent, version and hardware changes made no difference) and moved to the
 /// `akd` daemon identity, which Apple still accepts. Nothing else about the
 /// description changes: it stays `<model> <os;version;build> <this>`.
+///
+/// A Windows identity is provisioned as `com.apple.iTunes`, but signs in as
+/// `<PC> <Windows;...> <this>` all the same -- what upstream Impactor 88e0f3c
+/// sends. Sending the iTunes client verbatim at sign-in was answered with
+/// -22421 (October 2026).
 pub(crate) const GSA_CLIENT_APP: &str = "com.apple.AuthKit/1 (com.apple.akd/1.0)";
 
 impl AnisetteData {
@@ -57,9 +65,9 @@ impl AnisetteData {
     /// over a websocket. A refusal is almost always transient, so back off and
     /// ask again rather than failing the sign-in.
     ///
-    /// A server that ran out of time is treated more patiently than one that
-    /// refused: it is the ordinary way a brand new identity fails to come out
-    /// the first time, and waiting it out is the whole fix.
+    /// A server that ran out of time is tried again more often and sooner than
+    /// one that refused: it is the ordinary way a brand new identity fails to
+    /// come out the first time, and another go is the whole fix.
     pub async fn new(config: AnisetteConfiguration) -> Result<Self, Error> {
         let mut backoff = PROVISION_BACKOFF;
         let mut attempt = 1;
@@ -71,11 +79,12 @@ impl AnisetteData {
             };
 
             let timed_out = matches!(error, Error::Anisette(AnisetteError::ProvisioningTimeout));
-            let attempts = if timed_out {
-                backoff = backoff.max(PROVISION_TIMEOUT_BACKOFF);
-                PROVISION_TIMEOUT_ATTEMPTS
+            let (attempts, wait) = if timed_out {
+                (PROVISION_TIMEOUT_ATTEMPTS, PROVISION_TIMEOUT_WAIT)
             } else {
-                PROVISION_ATTEMPTS
+                let wait = backoff;
+                backoff = (backoff * 2).min(PROVISION_BACKOFF_CAP);
+                (PROVISION_ATTEMPTS, wait)
             };
 
             if attempt >= attempts {
@@ -83,12 +92,11 @@ impl AnisetteData {
             }
 
             log::warn!(
-                "Anisette attempt {attempt} of {attempts} failed ({error}); retrying in {}s",
-                backoff.as_secs()
+                "Anisette attempt {attempt} of {attempts} failed ({error}); retrying in {:.1}s",
+                wait.as_secs_f32()
             );
 
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(PROVISION_BACKOFF_CAP);
+            tokio::time::sleep(wait).await;
             attempt += 1;
         }
     }
@@ -143,6 +151,10 @@ impl AnisetteData {
 
         let mut headers = self.base_headers.clone();
         let old_client_info = headers.remove("X-Mme-Client-Info");
+        // The provider's user agent rides along in the same map, but it is a
+        // request header chosen by each caller (see `gsa_user_agent`), never a
+        // field of the `cpd` body or a developer-services header.
+        headers.remove("User-Agent");
 
         if client_info {
             let Some(provided) = old_client_info else {
@@ -186,6 +198,21 @@ impl AnisetteData {
         }
 
         headers
+    }
+
+    /// The `User-Agent` for GrandSlam sign-in requests: the one the anisette
+    /// provider pairs with its client description, so the request describes one
+    /// consistent client. Falls back to [`crate::auth::GSA_USER_AGENT`] for a
+    /// provider that does not name one -- which includes the remote v3
+    /// provider, so sign-in sends the same agent as upstream Impactor.
+    pub fn gsa_user_agent(&self) -> String {
+        // Read from the provider's own map: `generate_headers` strips it.
+        self.base_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, agent)| agent.trim().to_string())
+            .filter(|agent| !agent.is_empty())
+            .unwrap_or_else(|| crate::auth::GSA_USER_AGENT.to_string())
     }
 
     pub fn to_plist(&self, cpd: bool, client_info: bool, app_info: bool) -> plist::Dictionary {
@@ -276,6 +303,35 @@ mod tests {
                 .unwrap(),
             SENT
         );
+    }
+
+    #[test]
+    fn a_windows_identity_signs_in_as_akd_on_windows() {
+        // Provisioned as iTunes (omnisette::WINDOWS_CLIENT_INFO); signs in the
+        // way upstream Impactor 88e0f3c does. Model and OS stay Windows.
+        assert_eq!(
+            data_with_client_info(
+                "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
+            )
+            .get_header("x-mme-client-info")
+            .unwrap(),
+            "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
+    }
+
+    #[test]
+    fn the_providers_user_agent_is_used_for_sign_in_and_kept_out_of_the_body() {
+        let mut data = data_with_client_info(SENT);
+        // A provider that names none: the built-in agent.
+        assert_eq!(data.gsa_user_agent(), crate::auth::GSA_USER_AGENT);
+
+        data.base_headers
+            .insert("User-Agent".to_string(), "akd/1.0 CFNetwork/808.1.4".to_string());
+        assert_eq!(data.gsa_user_agent(), "akd/1.0 CFNetwork/808.1.4");
+
+        // Never a `cpd` field, never a developer-services header.
+        assert!(!data.to_plist(true, true, true).contains_key("User-Agent"));
+        assert!(data.get_header("user-agent").is_err());
     }
 
     #[test]

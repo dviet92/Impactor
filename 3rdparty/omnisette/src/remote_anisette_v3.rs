@@ -17,6 +17,7 @@ use std::fmt::Write;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
+use crate::apple_connection::AppleConnection;
 use crate::{AnisetteError, anisette_headers_provider::AnisetteHeadersProvider};
 
 fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
@@ -126,6 +127,9 @@ impl AnisetteState {
 }
 pub struct AnisetteClient {
     client_info: AnisetteClientInfo,
+    /// What `lookup` is sent with. Upstream Impactor keeps the Mac `akd` claim
+    /// there even when provisioning claims Windows (321eac4).
+    lookup_client_info: String,
     url: String,
     /// Built once and reused. Each request still opens its own connection (see
     /// `make_reqwest`); what is saved is rebuilding the TLS stack three times
@@ -191,6 +195,23 @@ impl AnisetteData {
 const APPLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const APPLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Where Apple takes the two provisioning steps, as `lookup` answered.
+#[derive(Clone)]
+struct ProvisioningUrls {
+    start: String,
+    finish: String,
+}
+
+/// `lookup`'s answer, remembered for the rest of the run.
+static PROVISIONING_URLS: std::sync::Mutex<Option<ProvisioningUrls>> =
+    std::sync::Mutex::new(None);
+
+fn forget_provisioning_urls() {
+    if let Ok(mut cached) = PROVISIONING_URLS.lock() {
+        *cached = None;
+    }
+}
+
 fn make_reqwest() -> Result<Client, AnisetteError> {
     let builder = ClientBuilder::new()
         .http1_title_case_headers()
@@ -202,32 +223,41 @@ fn make_reqwest() -> Result<Client, AnisetteError> {
         // connection of its own -- which is what building a client per request
         // used to do by accident, and what this keeps doing on purpose now that
         // the client is built once and reused.
-        .pool_max_idle_per_host(0);
-    Ok(crate::apply_proxy(builder)?.build()?)
+        .pool_max_idle_per_host(0)
+        // Never through the user's proxy: creating an identity is timed by the
+        // anisette server, and a proxy hop on every round trip to Apple is
+        // what pushed it past that time. Only sign-in goes through the proxy.
+        .no_proxy();
+    Ok(builder.build()?)
 }
 
-/// The client application Apple currently accepts in `X-Mme-Client-Info`.
+/// The client application put in place of a blocked one in `X-Mme-Client-Info`.
 ///
 /// Since September 2026 Apple's edge refuses any GrandSlam request whose client
 /// info names `com.apple.dt.Xcode`, answering with a generic HTML error page
-/// (HTTP 503, later 429) before reading the request. The public anisette
-/// servers still advertise the Xcode identity from `/v3/client_info`, and this
-/// provider used to replay it verbatim to Apple on every provisioning call --
-/// `lookup`, `midStartProvisioning`, `midFinishProvisioning` -- so provisioning
-/// a fresh identity failed even after the sign-in path had been fixed. The
-/// identity is corrected here, at the one place it enters, rather than trusting
-/// the server (AltStore PR #1796 does the same on device).
+/// (HTTP 503, later 429) before reading the request. Public anisette servers
+/// advertised the Xcode identity from `/v3/client_info` for a while, and this
+/// provider replays the advertised identity to Apple on every provisioning call
+/// -- `lookup`, `midStartProvisioning`, `midFinishProvisioning` -- so that one
+/// token is corrected here, at the one place it enters.
 const CLIENT_APP: &str = "com.apple.AuthKit/1 (com.apple.akd/1.0)";
 
-/// Rewrites the client-application segment of a `<model> <os> <app>`
-/// description to [`CLIENT_APP`]; an unexpected shape is passed through.
+/// The token Apple's edge refuses outright.
+const BLOCKED_CLIENT_APP: &str = "com.apple.dt.Xcode";
+
+/// The advertised `<model> <os> <app>` description, as it will be sent to the
+/// provisioning endpoints when the configuration does not name a client.
+///
+/// **Verbatim**, unless the app segment names [`BLOCKED_CLIENT_APP`], in which
+/// case only that segment becomes [`CLIENT_APP`]. An unexpected shape is passed
+/// through.
 fn accepted_client_info(advertised: &str) -> String {
     match advertised
         .split('<')
         .nth(3)
         .and_then(|segment| segment.split('>').next())
     {
-        Some(app) if !app.is_empty() => advertised.replace(app, CLIENT_APP),
+        Some(app) if app.contains(BLOCKED_CLIENT_APP) => advertised.replace(app, CLIENT_APP),
         _ => advertised.to_string(),
     }
 }
@@ -286,28 +316,50 @@ fn plist_dict<'d>(
 }
 
 impl AnisetteClient {
-    pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
+    /// `client_info`, when given, replaces the client the server advertises
+    /// (see [`crate::AnisetteConfiguration::set_client_info`]).
+    pub async fn new(
+        url: String,
+        client_info: Option<&str>,
+    ) -> Result<AnisetteClient, AnisetteError> {
         let path = format!("{}/v3/client_info", url);
         let http = make_reqwest()?;
-        let mut client_info = http
+        let mut advertised = http
             .get(path)
             .send()
             .await?
             .json::<AnisetteClientInfo>()
             .await?;
 
-        let accepted = accepted_client_info(&client_info.client_info);
-        if accepted != client_info.client_info {
-            log::info!(
-                "anisette server advertises client info {:?}; sending {:?} instead",
-                client_info.client_info,
-                accepted
-            );
-            client_info.client_info = accepted;
-        }
+        let lookup_client_info = match client_info {
+            // Upstream Impactor 321eac4 / 88e0f3c: provision as the given
+            // client, but look the URLs up as the Mac `akd` client.
+            Some(claimed) => {
+                log::info!(
+                    "anisette server advertises client info {:?}; provisioning as {:?}",
+                    advertised.client_info,
+                    claimed
+                );
+                advertised.client_info = claimed.to_string();
+                crate::adi_proxy::CLIENT_INFO_HEADER.to_string()
+            }
+            None => {
+                let accepted = accepted_client_info(&advertised.client_info);
+                if accepted != advertised.client_info {
+                    log::info!(
+                        "anisette server advertises client info {:?}; sending {:?} instead",
+                        advertised.client_info,
+                        accepted
+                    );
+                    advertised.client_info = accepted;
+                }
+                advertised.client_info.clone()
+            }
+        };
 
         Ok(AnisetteClient {
-            client_info,
+            client_info: advertised,
+            lookup_client_info,
             url,
             http,
         })
@@ -317,18 +369,89 @@ impl AnisetteClient {
         &self,
         state: &AnisetteState,
         builder: RequestBuilder,
+        client_info: &str,
     ) -> RequestBuilder {
+        self.apple_headers(state, client_info)
+            .into_iter()
+            .fold(builder, |builder, (name, value)| builder.header(name, value))
+    }
+
+    /// The headers every provisioning request to Apple carries.
+    fn apple_headers(&self, state: &AnisetteState, client_info: &str) -> Vec<(&'static str, String)> {
         let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 
-        builder
-            .header("X-Mme-Client-Info", &self.client_info.client_info)
-            .header("User-Agent", &self.client_info.user_agent)
-            .header("Content-Type", "text/x-xml-plist")
-            .header("X-Apple-I-MD-LU", encode_hex(&state.md_lu()))
-            .header("X-Mme-Device-Id", state.device_id())
-            .header("X-Apple-I-Client-Time", dt.format("%+").to_string())
-            .header("X-Apple-I-TimeZone", "UTC")
-            .header("X-Apple-Locale", "en_US")
+        vec![
+            ("X-Mme-Client-Info", client_info.to_string()),
+            ("User-Agent", self.client_info.user_agent.clone()),
+            ("Content-Type", "text/x-xml-plist".to_string()),
+            ("X-Apple-I-MD-LU", encode_hex(&state.md_lu())),
+            ("X-Mme-Device-Id", state.device_id()),
+            ("X-Apple-I-Client-Time", dt.format("%+").to_string()),
+            ("X-Apple-I-TimeZone", "UTC".to_string()),
+            ("X-Apple-Locale", "en_US".to_string()),
+        ]
+    }
+
+    /// The `midStartProvisioning` / `midFinishProvisioning` URLs, from
+    /// `lookup`. Apple's answer does not change, so it is asked for once per
+    /// run rather than on every attempt (each ask took 3–7 seconds).
+    async fn provisioning_urls(
+        &self,
+        state: &AnisetteState,
+    ) -> Result<ProvisioningUrls, AnisetteError> {
+        if let Some(urls) = PROVISIONING_URLS.lock().ok().and_then(|cached| cached.clone()) {
+            debug!("Using remembered provisioning urls");
+            return Ok(urls);
+        }
+
+        let started = Instant::now();
+        let resp = self
+            .build_apple_request(
+                state,
+                self.http
+                    .get("https://gsa.apple.com/grandslam/GsService2/lookup"),
+                &self.lookup_client_info,
+            )
+            .send()
+            .await?;
+        log::info!("[anisette] lookup answered in {:?}", started.elapsed());
+        let status = resp.status();
+        let text = resp.text().await?;
+
+        let protocol_val = apple_plist("lookup", status, &text)?;
+        let urls = plist_dict("lookup", &protocol_val, "urls")?;
+        let urls = ProvisioningUrls {
+            start: plist_str("lookup", urls, "midStartProvisioning")?.to_string(),
+            finish: plist_str("lookup", urls, "midFinishProvisioning")?.to_string(),
+        };
+
+        if let Ok(mut cached) = PROVISIONING_URLS.lock() {
+            *cached = Some(urls.clone());
+        }
+        Ok(urls)
+    }
+
+    /// POSTs a provisioning step on `connection`, opening a new one first if it
+    /// is gone or was opened to another host.
+    async fn post_provisioning_step(
+        &self,
+        connection: &mut Option<AppleConnection>,
+        state: &AnisetteState,
+        url: &str,
+        body: String,
+    ) -> Result<(reqwest::StatusCode, String), AnisetteError> {
+        if !connection.as_ref().is_some_and(|open| open.serves(url)) {
+            debug!("Opening a connection to Apple for {url}");
+            *connection = Some(AppleConnection::open(url, APPLE_CONNECT_TIMEOUT).await?);
+        }
+        let open = connection.as_mut().expect("opened above");
+        open.post(
+            url,
+            &self.apple_headers(state, &self.client_info.client_info),
+            body,
+            APPLE_REQUEST_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn get_headers(&self, state: &AnisetteState) -> Result<AnisetteData, AnisetteError> {
@@ -401,31 +524,32 @@ impl AnisetteClient {
     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
         debug!("Provisioning Anisette");
         let started = Instant::now();
-        let resp = self
-            .build_apple_request(
-                &state,
-                self.http
-                    .get("https://gsa.apple.com/grandslam/GsService2/lookup"),
-            )
-            .send()
-            .await?;
-        log::info!("[anisette] lookup answered in {:?}", started.elapsed());
-        let status = resp.status();
-        let text = resp.text().await?;
-
-        let protocol_val = apple_plist("lookup", status, &text)?;
-        let urls = plist_dict("lookup", &protocol_val, "urls")?;
-
-        let start_provisioning_url = plist_str("lookup", urls, "midStartProvisioning")?;
-        let end_provisioning_url = plist_str("lookup", urls, "midFinishProvisioning")?;
+        let urls = self.provisioning_urls(state).await?;
+        let start_provisioning_url = urls.start.as_str();
+        let end_provisioning_url = urls.finish.as_str();
         debug!(
             "Got provisioning urls: {} and {}",
             start_provisioning_url, end_provisioning_url
         );
 
+        // The connection both timed requests to Apple will use is opened while
+        // the session with the anisette server is being set up, so its
+        // handshake is not part of the time the server allows each step. If it
+        // cannot be opened now, the first step opens one itself.
         let provision_ws_url =
             format!("{}/v3/provisioning_session", self.url).replace("https://", "wss://");
-        let (mut connection, _) = connect_async(&provision_ws_url).await?;
+        let (apple, session) = tokio::join!(
+            AppleConnection::open(start_provisioning_url, APPLE_CONNECT_TIMEOUT),
+            connect_async(&provision_ws_url),
+        );
+        let (mut connection, _) = session?;
+        let mut apple = match apple {
+            Ok(apple) => Some(apple),
+            Err(e) => {
+                log::warn!("[anisette] could not open a connection to Apple ahead of time: {e}");
+                None
+            }
+        };
 
         #[derive(Deserialize)]
         #[serde(tag = "result")]
@@ -503,16 +627,20 @@ impl AnisetteClient {
                             header: Dictionary::new(),
                             request: Dictionary::new(),
                         };
-                        let resp = self
-                            .build_apple_request(state, self.http.post(start_provisioning_url))
-                            .body(plist_to_string(&body_data)?)
-                            .send()
+                        let (status, text) = self
+                            .post_provisioning_step(
+                                &mut apple,
+                                state,
+                                start_provisioning_url,
+                                plist_to_string(&body_data)?,
+                            )
                             .await?;
-                        let status = resp.status();
-                        let text = resp.text().await?;
 
                         let step = "midStartProvisioning";
-                        let protocol_val = apple_plist(step, status, &text)?;
+                        let protocol_val = apple_plist(step, status, &text).inspect_err(|_| {
+                            // In case the remembered URL is what Apple refused.
+                            forget_provisioning_urls();
+                        })?;
                         let response = plist_dict(step, &protocol_val, "Response")?;
                         let spim = plist_str(step, response, "spim")?;
 
@@ -538,13 +666,14 @@ impl AnisetteClient {
                             header: Dictionary::new(),
                             request: Dictionary::from_iter([("cpim", cpim)].into_iter()),
                         };
-                        let resp = self
-                            .build_apple_request(state, self.http.post(end_provisioning_url))
-                            .body(plist_to_string(&body_data)?)
-                            .send()
+                        let (status, text) = self
+                            .post_provisioning_step(
+                                &mut apple,
+                                state,
+                                end_provisioning_url,
+                                plist_to_string(&body_data)?,
+                            )
                             .await?;
-                        let status = resp.status();
-                        let text = resp.text().await?;
 
                         let step = "midFinishProvisioning";
                         let protocol_val = apple_plist(step, status, &text)?;
@@ -620,6 +749,7 @@ pub struct RemoteAnisetteProviderV3 {
     pub state: Option<AnisetteState>,
     configuration_path: PathBuf,
     serial: String,
+    client_info: Option<String>,
 }
 
 impl RemoteAnisetteProviderV3 {
@@ -627,6 +757,7 @@ impl RemoteAnisetteProviderV3 {
         url: String,
         configuration_path: PathBuf,
         serial: String,
+        client_info: Option<String>,
     ) -> RemoteAnisetteProviderV3 {
         RemoteAnisetteProviderV3 {
             client_url: url,
@@ -634,6 +765,7 @@ impl RemoteAnisetteProviderV3 {
             state: None,
             configuration_path,
             serial,
+            client_info,
         }
     }
 }
@@ -645,7 +777,9 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
         _skip_provisioning: bool,
     ) -> Result<HashMap<String, String>, AnisetteError> {
         if self.client.is_none() {
-            self.client = Some(AnisetteClient::new(self.client_url.clone()).await?);
+            self.client = Some(
+                AnisetteClient::new(self.client_url.clone(), self.client_info.as_deref()).await?,
+            );
         }
         let client = self.client.as_ref().unwrap();
 
@@ -711,6 +845,14 @@ mod client_info_tests {
         assert_eq!(accepted_client_info("<OnlyOne>"), "<OnlyOne>");
         assert_eq!(accepted_client_info(""), "");
     }
+
+    #[test]
+    fn a_windows_servers_own_client_reaches_apple_unchanged() {
+        // What ani.jkcoxson.com answers from /v3/client_info (checked 18/10/2026).
+        // Provisioning has to claim iTunes, not akd, on Windows.
+        let windows = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>";
+        assert_eq!(accepted_client_info(windows), windows);
+    }
 }
 
 #[cfg(test)]
@@ -728,6 +870,7 @@ mod tests {
             DEFAULT_ANISETTE_URL_V3.to_string(),
             "anisette_test".into(),
             "0".to_string(),
+            None,
         );
         info!(
             "Remote headers: {:?}",
@@ -735,6 +878,49 @@ mod tests {
                 .get_authentication_headers()
                 .await?
         );
+        Ok(())
+    }
+
+    /// Creates two throwaway Windows identities against Apple, the second with
+    /// `lookup` remembered. Network, and not quick: run by hand with
+    /// `cargo test -p plumeimpactor -p omnisette provisions_windows -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn provisions_windows_identities() -> Result<(), AnisetteError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tests::init_logger();
+
+        for round in 0..2 {
+            let dir = std::env::temp_dir().join(format!("omnisette-windows-test-{round}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut provider = RemoteAnisetteProviderV3::new(
+                DEFAULT_ANISETTE_URL_V3.to_string(),
+                dir.clone(),
+                "0".to_string(),
+                Some(crate::WINDOWS_CLIENT_INFO.to_string()),
+            );
+            let started = std::time::Instant::now();
+            let mut outcome = Err(AnisetteError::ProvisioningTimeout);
+            for _ in 0..10 {
+                outcome = (&mut provider as &mut dyn AnisetteHeadersProvider)
+                    .get_anisette_headers(false)
+                    .await;
+                match &outcome {
+                    Err(AnisetteError::ProvisioningTimeout) => {
+                        info!("round {round}: timed out, trying again");
+                        provider.state = None;
+                    }
+                    _ => break,
+                }
+            }
+            let headers = outcome?;
+            println!(
+                "round {round}: identity in {:?}; client info {:?}",
+                started.elapsed(),
+                headers.get("X-Mme-Client-Info")
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         Ok(())
     }
 }

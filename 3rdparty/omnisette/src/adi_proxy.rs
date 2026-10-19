@@ -191,8 +191,11 @@ impl dyn ADIProxy {
             .http1_title_case_headers()
             .danger_accept_invalid_certs(true) // TODO: pin the apple certificate
             .user_agent(AKD_USER_AGENT)
-            .default_headers(headers);
-        let http_client = crate::apply_proxy(builder)?.build()?;
+            .default_headers(headers)
+            // Provisioning never goes through the user's proxy; only sign-in
+            // does (see `remote_anisette_v3::make_reqwest`).
+            .no_proxy();
+        let http_client = builder.build()?;
 
         Ok(http_client)
     }

@@ -100,7 +100,8 @@ impl Account {
         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
         gsa_headers.insert(
             "User-Agent",
-            HeaderValue::from_str(GSA_USER_AGENT).unwrap(),
+            HeaderValue::from_str(&valid_anisette.gsa_user_agent())
+                .unwrap_or_else(|_| HeaderValue::from_static(GSA_USER_AGENT)),
         );
         gsa_headers.insert(
             "X-MMe-Client-Info",

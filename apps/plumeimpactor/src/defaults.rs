@@ -86,6 +86,57 @@ pub fn get_anisette_path(group: Option<u32>) -> PathBuf {
     }
 }
 
+/// The anisette profile every new sign-in uses: an identity provisioned on the
+/// default server (`ani.sidestore.app`) as a Windows iTunes client
+/// ([`plume_core::WINDOWS_CLIENT_INFO`]), as upstream Impactor 2.7.1 does.
+///
+/// From 12 October 2026 Apple refuses sign-ins through identities provisioned
+/// claiming a Mac (-80045), which is every original `anisette/` identity.
+/// `ani.jkcoxson.com` ([`plume_core::WINDOWS_ANISETTE_URL_V3`]) was tried for
+/// this profile first, but provisioning there mostly timed out and sign-ins
+/// were refused with -22421. Accounts signed in before that keep their
+/// original identity and source -- their stored tokens still sign apps, and
+/// moving them would mean a new device to Apple and a fresh two-factor code
+/// for each. Only a sign-in, new or repeated, puts an account on this profile.
+pub const SIGN_IN_ANISETTE_PROFILE: &str = "windows";
+
+/// The anisette configuration an account signs through.
+pub fn anisette_config(account: &plume_store::GsaAccount) -> plume_core::AnisetteConfiguration {
+    anisette_config_for(account.anisette_profile(), account.identity_group())
+}
+
+/// The anisette configuration for a profile and identity group.
+///
+/// Each profile keeps its own `state.plist` files: an identity is provisioned
+/// against one server and means nothing to another, and overwriting the
+/// original files would cut off every account still signing with them. The
+/// original profile stays exactly where it always was ([`get_anisette_path`]);
+/// `"windows"` lives under `anisette-windows/`, as `machine/` for the
+/// ungrouped identity and `group-n/` for the shared ones.
+pub fn anisette_config_for(
+    profile: Option<&str>,
+    group: Option<u32>,
+) -> plume_core::AnisetteConfiguration {
+    let config = plume_core::AnisetteConfiguration::default();
+
+    match profile {
+        Some(SIGN_IN_ANISETTE_PROFILE) => {
+            let dir = get_data_path().join("anisette-windows").join(match group {
+                Some(group) => format!("group-{group}"),
+                None => "machine".to_string(),
+            });
+            fs::create_dir_all(&dir).ok();
+
+            config
+                .set_client_info(Some(plume_core::WINDOWS_CLIENT_INFO.to_string()))
+                .set_configuration_path(dir)
+        }
+        // `None`, or a profile this build does not know: the original source,
+        // which is at least where every account from before profiles lives.
+        _ => config.set_configuration_path(get_anisette_path(group)),
+    }
+}
+
 pub fn get_data_path() -> PathBuf {
     let base = if cfg!(windows) {
         env::var("APPDATA").unwrap()
