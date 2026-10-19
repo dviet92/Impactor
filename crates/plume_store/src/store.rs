@@ -162,6 +162,8 @@ pub struct AccountStore {
     #[serde(default)]
     device_accounts: HashMap<String, DeviceAccountEntry>, // UDID -> who installed, and when
     #[serde(default)]
+    device_homes: HashMap<String, DeviceInstall>, // UDID -> account that last signed it, kept past the window
+    #[serde(default)]
     install_status: HashMap<String, DeviceInstallStatus>, // UDID -> last attempt result
     #[serde(default)]
     auto_select_account: bool, // prefer `device_accounts` over `selected_account` when installing
@@ -316,6 +318,11 @@ impl AccountStore {
                     });
                 }
             }
+            for home in self.device_homes.values_mut() {
+                if home.email == old {
+                    home.email = email.clone();
+                }
+            }
         }
 
         self.accounts.insert(email.clone(), account);
@@ -339,6 +346,9 @@ impl AccountStore {
         }
         // Otherwise auto-select would keep pointing devices at an account that is gone.
         self.device_accounts.retain(|_, entry| entry.email() != email);
+        // Same for the long-lived pairing: an account removed and added back
+        // starts with no devices of its own, like everything else about it.
+        self.device_homes.retain(|_, home| home.email != email);
     }
 
     pub async fn account_select(&mut self, email: &str) -> Result<(), Error> {
@@ -686,6 +696,10 @@ impl AccountStore {
             }),
         );
 
+        // And the pairing that outlives it: which Apple ID this device belongs
+        // with, for the next install once the week is up.
+        self.remember_home(udid, email, installed_at);
+
         // The device entry itself is dropped after seven days; this copy on the
         // account is not, so the list can still say when the account was last
         // used. Only ever moves forward: a batch can record devices out of
@@ -843,6 +857,25 @@ impl AccountStore {
             }
         }
 
+        // Every real install still on record also seeds the long-lived pairing,
+        // before the week-old ones are dropped below -- that is how a config
+        // written before pairings existed gets them on its first load.
+        let seeds: Vec<(String, String, DateTime<Utc>)> = self
+            .device_accounts
+            .iter()
+            .filter(|(udid, _)| !udid.starts_with(MANUAL_FULL_PREFIX))
+            .filter_map(|(udid, entry)| {
+                entry
+                    .installed_at()
+                    .map(|at| (udid.clone(), entry.email().to_string(), at))
+            })
+            .collect();
+        for (udid, email, at) in seeds {
+            if self.remember_home(&udid, &email, at) {
+                changed = true;
+            }
+        }
+
         let cutoff = Self::window_cutoff(now);
         let before = self.device_accounts.len();
         self.device_accounts.retain(|_, entry| entry.is_within(cutoff));
@@ -861,7 +894,8 @@ impl AccountStore {
     pub fn forget_device_account_sync(&mut self, udid: &str) -> Result<(), Error> {
         let had_account = self.device_accounts.remove(udid).is_some();
         let had_status = self.install_status.remove(udid).is_some();
-        if !had_account && !had_status {
+        let had_home = self.device_homes.remove(udid).is_some();
+        if !had_account && !had_status && !had_home {
             return Ok(());
         }
         self.save_sync()
@@ -915,34 +949,22 @@ impl AccountStore {
         now: DateTime<Utc>,
         refused: &HashSet<String>,
     ) -> (Vec<(String, Vec<String>)>, Vec<String>) {
-        let mut simulated = self.clone();
+        let assignment = self.assign_devices(udids, now, refused);
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
         let mut unassigned = Vec::new();
 
+        // Grouped in the order the devices were given, whichever pass placed
+        // them, so the run still reaches them in the order they were ticked.
         for udid in udids {
-            let Some(email) = simulated
-                .auto_account_for_device(Some(udid), now, refused)
-                .map(|account| account.email().clone())
-            else {
+            let Some(email) = assignment.get(udid) else {
                 unassigned.push(udid.clone());
                 continue;
             };
 
-            match groups.iter_mut().find(|(seen, _)| *seen == email) {
+            match groups.iter_mut().find(|(seen, _)| seen == email) {
                 Some((_, devices)) => devices.push(udid.clone()),
                 None => groups.push((email.clone(), vec![udid.clone()])),
             }
-
-            // Count it against the account straight away, so the next device
-            // sees that account one fuller -- the same bookkeeping the run does
-            // when it records each signature.
-            simulated.device_accounts.insert(
-                udid.clone(),
-                DeviceAccountEntry::Dated(DeviceInstall {
-                    email,
-                    installed_at: now,
-                }),
-            );
         }
 
         (groups, unassigned)
@@ -953,29 +975,71 @@ impl AccountStore {
         udids: &[String],
         now: DateTime<Utc>,
     ) -> HashMap<String, String> {
+        self.assign_devices(udids, now, &HashSet::new())
+    }
+
+    /// Which account each of `udids` gets, as a run would hand them out.
+    ///
+    /// Two passes over a throwaway copy, each pick counted against its account
+    /// straight away so the next device sees it one fuller -- the same
+    /// bookkeeping the run does when it records each signature.
+    ///
+    /// The first pass seats every device that already belongs with an Apple ID
+    /// (still inside its week, or one of the account's most recent devices)
+    /// before any other device is placed. Only then do the rest share out
+    /// what is left. Done in one pass, a phone with no history ticked above an
+    /// account's own phones could take one of its slots, and that account's
+    /// third phone would be pushed onto a stranger -- which is exactly how a
+    /// reinstall after a week used to scatter thirty phones across ten Apple
+    /// IDs at random.
+    fn assign_devices(
+        &self,
+        udids: &[String],
+        now: DateTime<Utc>,
+        refused: &HashSet<String>,
+    ) -> HashMap<String, String> {
         let mut simulated = self.clone();
-        let mut assignment = HashMap::new();
+        let mut assignment: HashMap<String, String> = HashMap::new();
+        let batch: HashSet<&str> = udids.iter().map(String::as_str).collect();
 
-        for udid in udids {
-            let Some(email) = simulated
-                .auto_account_for_device(Some(udid), now, &HashSet::new())
-                .map(|account| account.email().clone())
-            else {
-                continue;
-            };
-
-            assignment.insert(udid.clone(), email.clone());
-
-            // Count this device against the account it landed on, so the next
-            // device in the list sees the account one fuller -- exactly what the
-            // batch does when it records each successful install.
+        fn place(
+            simulated: &mut AccountStore,
+            assignment: &mut HashMap<String, String>,
+            udid: &str,
+            email: String,
+            now: DateTime<Utc>,
+        ) {
+            assignment.insert(udid.to_string(), email.clone());
             simulated.device_accounts.insert(
-                udid.clone(),
+                udid.to_string(),
                 DeviceAccountEntry::Dated(DeviceInstall {
                     email,
                     installed_at: now,
                 }),
             );
+        }
+
+        // With auto-select off every device goes to the ticked account, so
+        // there is nothing to seat first.
+        if self.auto_select_account {
+            for udid in udids {
+                if let Some(email) = simulated.staying_account(udid, now, refused) {
+                    place(&mut simulated, &mut assignment, udid, email, now);
+                }
+            }
+        }
+
+        for udid in udids {
+            if assignment.contains_key(udid) {
+                continue;
+            }
+
+            if let Some(email) = simulated
+                .pick_account_for_device(Some(udid), now, refused, &batch)
+                .map(|account| account.email().clone())
+            {
+                place(&mut simulated, &mut assignment, udid, email, now);
+            }
         }
 
         assignment
@@ -992,11 +1056,15 @@ impl AccountStore {
     /// 1. the account that already provisioned this device, while its 7-day
     ///    certificate window is still open, so the device stays on one Apple ID
     ///    instead of burning a slot on another;
-    /// 2. otherwise the account carrying the fewest devices in that window, and
-    ///    only while it is under the per-account cap, which spreads devices out
-    ///    rather than filling one ID and then failing;
-    /// 3. otherwise the account ticked in Settings, so auto-select never leaves
-    ///    the user with nothing at all.
+    /// 2. otherwise the account the device belongs with -- the one that signed
+    ///    it last, if the device is among that account's three most recent --
+    ///    while that account has room. The week being over is no reason to move
+    ///    a phone: reinstalling thirty phones on ten accounts puts each phone
+    ///    back on the Apple ID it had, not on whichever sorts first;
+    /// 3. otherwise an account with room, newest first, preferring room that
+    ///    none of an account's own absent devices is waiting for;
+    /// 4. otherwise the account ticked in Settings, if it has room, so
+    ///    auto-select never leaves the user with nothing at all.
     ///
     /// With auto-select off it is always the ticked account.
     pub fn auto_account_for_device(
@@ -1004,6 +1072,54 @@ impl AccountStore {
         udid: Option<&str>,
         now: DateTime<Utc>,
         refused: &HashSet<String>,
+    ) -> Option<&GsaAccount> {
+        let batch: HashSet<&str> = udid.into_iter().collect();
+        self.pick_account_for_device(udid, now, refused, &batch)
+    }
+
+    /// The account `udid` stays with, when it has one it can stay with: still
+    /// inside its week on one (rule 1), or one of an account's most recent
+    /// devices while that account has room (rule 2). `None` means the device
+    /// is free to go wherever there is room.
+    fn staying_account(
+        &self,
+        udid: &str,
+        now: DateTime<Utc>,
+        refused: &HashSet<String>,
+    ) -> Option<String> {
+        let cutoff = Self::window_cutoff(now);
+
+        if let Some(email) = self
+            .device_accounts
+            .get(udid)
+            .filter(|entry| entry.is_within(cutoff))
+            .map(DeviceAccountEntry::email)
+            .filter(|email| self.accounts.contains_key(*email) && !refused.contains(*email))
+        {
+            return Some(email.to_string());
+        }
+
+        self.home_account_for_device(udid)
+            .filter(|email| self.accounts.contains_key(*email) && !refused.contains(*email))
+            .filter(|email| self.has_device_room(email, cutoff))
+            .map(str::to_string)
+    }
+
+    /// [`auto_account_for_device`](Self::auto_account_for_device), knowing
+    /// which other devices are being placed in the same run.
+    ///
+    /// `batch` matters only for the soft preference in step 3: an account
+    /// holding slots for its own devices that are *not* in this run is passed
+    /// over in favour of one with room nobody is waiting for, so a phone
+    /// without history does not take the place a paired phone will want
+    /// tomorrow. It is a preference, not a block -- with no other room left
+    /// the slot is still used.
+    fn pick_account_for_device(
+        &self,
+        udid: Option<&str>,
+        now: DateTime<Utc>,
+        refused: &HashSet<String>,
+        batch: &HashSet<&str>,
     ) -> Option<&GsaAccount> {
         let not_refused = |account: &&GsaAccount| !refused.contains(account.email());
 
@@ -1013,22 +1129,22 @@ impl AccountStore {
 
         let cutoff = Self::window_cutoff(now);
 
-        // 1. Stay on the Apple ID this device is already signed with.
+        // 1. Stay on the Apple ID this device is already signed with, and
+        // 2. failing that, go back to the Apple ID it belongs with.
         if let Some(account) = udid
             .filter(|udid| !udid.is_empty())
-            .and_then(|udid| self.device_accounts.get(udid))
-            .filter(|entry| entry.is_within(cutoff))
-            .and_then(|entry| self.accounts.get(entry.email()))
-            .filter(not_refused)
+            .and_then(|udid| self.staying_account(udid, now, refused))
+            .and_then(|email| self.accounts.get(&email))
         {
             return Some(account);
         }
 
-        // 2. Spread the load across the accounts that still have room.
+        // 3. Spread the load across the accounts that still have room.
         struct Candidate<'a> {
             email: &'a str,
             account: &'a GsaAccount,
             used: usize,
+            unpromised_room: bool,
             added_at: Option<DateTime<Utc>>,
         }
 
@@ -1036,11 +1152,16 @@ impl AccountStore {
             .accounts
             .iter()
             .filter(|(email, _)| !refused.contains(*email))
-            .map(|(email, account)| Candidate {
-                email: email.as_str(),
-                account,
-                used: self.devices_installed_since(email, cutoff),
-                added_at: account.added_at(),
+            .map(|(email, account)| {
+                let used = self.devices_installed_since(email, cutoff);
+                let promised = self.slots_promised_elsewhere(email, batch, cutoff);
+                Candidate {
+                    email: email.as_str(),
+                    account,
+                    used,
+                    unpromised_room: used + promised < AUTO_ACCOUNT_MAX_DEVICES,
+                    added_at: account.added_at(),
+                }
             })
             .filter(|candidate| candidate.used < AUTO_ACCOUNT_MAX_DEVICES) // room left
             .collect();
@@ -1058,9 +1179,12 @@ impl AccountStore {
         // devices goes first so they fill evenly. `None` sorts below every
         // `Some`, so accounts stored before add dates existed count as oldest.
         // Email is the last resort so the pick never depends on hash map order.
+        //
+        // Ahead of all of that: room that no paired device is waiting for.
         candidates.sort_by(|a, b| {
-            b.added_at
-                .cmp(&a.added_at)
+            b.unpromised_room
+                .cmp(&a.unpromised_room)
+                .then_with(|| b.added_at.cmp(&a.added_at))
                 .then_with(|| a.used.cmp(&b.used))
                 .then_with(|| a.email.cmp(b.email))
         });
@@ -1069,7 +1193,7 @@ impl AccountStore {
             return Some(candidate.account);
         }
 
-        // 3. Nothing has room left. The ticked account is only usable here if
+        // 4. Nothing has room left. The ticked account is only usable here if
         //    it is under the cap too -- and reaching this point means it is
         //    not, because step 2 already considered every account against the
         //    same rule. Handing it out anyway would put a fourth device on an
@@ -1087,6 +1211,86 @@ impl AccountStore {
     /// Whether `email` can still take a device it does not already carry.
     fn has_device_room(&self, email: &str, cutoff: DateTime<Utc>) -> bool {
         self.devices_installed_since(email, cutoff) < AUTO_ACCOUNT_MAX_DEVICES
+    }
+
+    /// Records that `udid` belongs with `email` as of `at`. A later install
+    /// wins, an earlier one is ignored. Returns whether anything changed.
+    ///
+    /// This is the pairing that survives the 7-day window. The device entries
+    /// in `device_accounts` are dropped once their week is up -- they are what
+    /// counts against the cap -- and with them went the only record of which
+    /// Apple ID a phone was on, so the next install placed it as if it had
+    /// never been seen.
+    fn remember_home(&mut self, udid: &str, email: &str, at: DateTime<Utc>) -> bool {
+        if udid.is_empty() || udid.starts_with(MANUAL_FULL_PREFIX) {
+            return false;
+        }
+
+        if self
+            .device_homes
+            .get(udid)
+            .is_some_and(|home| home.installed_at >= at)
+        {
+            return false;
+        }
+
+        self.device_homes.insert(
+            udid.to_string(),
+            DeviceInstall {
+                email: email.to_string(),
+                installed_at: at,
+            },
+        );
+        true
+    }
+
+    /// The devices `email` was paired with most recently, newest first, at most
+    /// [`AUTO_ACCOUNT_MAX_DEVICES`] of them. These are the ones it takes back.
+    fn home_devices(&self, email: &str) -> Vec<&str> {
+        let mut devices: Vec<(&str, DateTime<Utc>)> = self
+            .device_homes
+            .iter()
+            .filter(|(_, home)| home.email == email)
+            .map(|(udid, home)| (udid.as_str(), home.installed_at))
+            .collect();
+
+        // Newest first; the UDID only breaks ties so the pick never depends on
+        // hash map order.
+        devices.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        devices.truncate(AUTO_ACCOUNT_MAX_DEVICES);
+        devices.into_iter().map(|(udid, _)| udid).collect()
+    }
+
+    /// The Apple ID `udid` belongs with: the one that signed it last, provided
+    /// the device is still among that account's most recent ones. A device an
+    /// account has since been replaced on by newer devices goes back to being
+    /// placed like any other.
+    pub fn home_account_for_device(&self, udid: &str) -> Option<&str> {
+        let email = self.device_homes.get(udid)?.email.as_str();
+        self.home_devices(email)
+            .contains(&udid)
+            .then_some(email)
+    }
+
+    /// How many of `email`'s paired devices are neither in `batch` nor already
+    /// counted against it this week -- the slots it is keeping for phones that
+    /// are not here.
+    fn slots_promised_elsewhere(
+        &self,
+        email: &str,
+        batch: &HashSet<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> usize {
+        self.home_devices(email)
+            .into_iter()
+            .filter(|udid| !batch.contains(udid))
+            .filter(|udid| {
+                !self
+                    .device_accounts
+                    .get(*udid)
+                    .is_some_and(|entry| entry.email() == email && entry.is_within(cutoff))
+            })
+            .count()
     }
 
     /// How many more devices `email` can take inside the current window.
@@ -1492,6 +1696,179 @@ mod tests {
         assert!(is_manual_full_udid("manual-full:a@x.com:2", "A@X.COM"));
         assert!(!is_manual_full_udid("manual-full:ab@x.com:0", "a@x.com"));
         assert!(!is_manual_full_udid("00008030-001A2B3C4D5E6F70", "a@x.com"));
+    }
+
+    /// Ten accounts, added a day apart, and thirty phones -- the reported
+    /// setup. Every phone is signed at `first`, three per account.
+    fn thirty_phones_on_ten_accounts(first: DateTime<Utc>) -> (AccountStore, Vec<String>) {
+        let mut store = AccountStore::default();
+        store.auto_select_account = true;
+        for i in 0..10 {
+            let email = format!("id{i}@x.com");
+            store.accounts.insert(
+                email.clone(),
+                account_added_at(&email, first - Duration::days(20 - i as i64)),
+            );
+        }
+
+        let phones: Vec<String> = (0..30).map(|i| format!("phone-{i:02}")).collect();
+        let (groups, unassigned) = store.plan_device_accounts_at(&phones, first, &HashSet::new());
+        assert!(unassigned.is_empty());
+        for (email, udids) in groups {
+            for udid in udids {
+                store.record_device_account_at_sync(&udid, &email, first).unwrap();
+            }
+        }
+        (store, phones)
+    }
+
+    fn pairing(store: &AccountStore, phones: &[String], now: DateTime<Utc>) -> HashMap<String, String> {
+        store.project_device_accounts_at(phones, now)
+    }
+
+    #[test]
+    fn a_reinstall_after_the_week_puts_every_phone_back_on_its_own_account() {
+        let first = Utc::now() - Duration::days(9);
+        let (mut store, phones) = thirty_phones_on_ten_accounts(first);
+        let before = pairing(&store, &phones, first);
+        assert_eq!(before.len(), 30);
+
+        // The week is over: the device entries are gone and every account
+        // shows three free slots again.
+        let now = Utc::now();
+        store.tidy_device_entries(now);
+        assert!(store.device_accounts.is_empty());
+        for i in 0..10 {
+            assert_eq!(store.remaining_device_slots(&format!("id{i}@x.com")), 3);
+        }
+
+        // A brand-new account added since would sort first under "newest
+        // first" -- it must not pull anyone off their own account.
+        store
+            .accounts
+            .insert("fresh@x.com".to_string(), account_added_at("fresh@x.com", now));
+
+        // Ticked in a different order this time, on purpose.
+        let mut reordered = phones.clone();
+        reordered.reverse();
+        let (groups, unassigned) = store.plan_device_accounts_at(&reordered, now, &HashSet::new());
+        assert!(unassigned.is_empty());
+
+        let mut after = HashMap::new();
+        for (email, udids) in groups {
+            assert_ne!(email, "fresh@x.com");
+            for udid in udids {
+                after.insert(udid, email.clone());
+            }
+        }
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_phone_without_history_does_not_take_a_paired_phones_place() {
+        let now = Utc::now();
+        let week_ago = now - Duration::days(AUTO_ACCOUNT_WINDOW_DAYS + 1);
+        let mut store = AccountStore::default();
+        store.auto_select_account = true;
+        // `paired` is the newer account, so on age alone it would be picked first.
+        store
+            .accounts
+            .insert("paired@x.com".to_string(), account_added_at("paired@x.com", now - Duration::days(1)));
+        store
+            .accounts
+            .insert("spare@x.com".to_string(), account_added_at("spare@x.com", now - Duration::days(30)));
+        for udid in ["a1", "a2", "a3"] {
+            store.record_device_account_at_sync(udid, "paired@x.com", week_ago).unwrap();
+        }
+        store.tidy_device_entries(now);
+
+        // The new phone is ticked first, in the same run as the three paired ones.
+        let phones: Vec<String> = ["new", "a1", "a2", "a3"].iter().map(|u| u.to_string()).collect();
+        let picked = store.project_device_accounts_at(&phones, now);
+        assert_eq!(picked["a1"], "paired@x.com");
+        assert_eq!(picked["a2"], "paired@x.com");
+        assert_eq!(picked["a3"], "paired@x.com");
+        assert_eq!(picked["new"], "spare@x.com");
+
+        // Alone, too: the paired account is keeping its slots for its phones.
+        assert_eq!(
+            store
+                .auto_account_for_device(Some("new"), now, &HashSet::new())
+                .map(|account| account.email().as_str()),
+            Some("spare@x.com")
+        );
+
+        // But it is a preference, not a wall: with no other room left the new
+        // phone still gets a slot.
+        store.mark_account_full_sync("spare@x.com").unwrap();
+        assert_eq!(
+            store
+                .auto_account_for_device(Some("new"), now, &HashSet::new())
+                .map(|account| account.email().as_str()),
+            Some("paired@x.com")
+        );
+    }
+
+    #[test]
+    fn a_marked_account_lets_its_phones_go() {
+        let now = Utc::now();
+        let week_ago = now - Duration::days(AUTO_ACCOUNT_WINDOW_DAYS + 1);
+        let mut store = store_with(&["broken@x.com", "other@x.com"]);
+        for udid in ["b1", "b2", "b3"] {
+            store.record_device_account_at_sync(udid, "broken@x.com", week_ago).unwrap();
+        }
+        store.tidy_device_entries(now);
+        store.mark_account_full_sync("broken@x.com").unwrap();
+
+        let phones: Vec<String> = ["b1", "b2", "b3"].iter().map(|u| u.to_string()).collect();
+        let picked = store.project_device_accounts_at(&phones, now);
+        assert!(picked.values().all(|email| email == "other@x.com"), "{picked:?}");
+    }
+
+    #[test]
+    fn only_an_accounts_three_most_recent_phones_belong_with_it() {
+        let now = Utc::now();
+        let mut store = store_with(&["a@x.com"]);
+        for (i, udid) in ["oldest", "p1", "p2", "p3"].iter().enumerate() {
+            store
+                .record_device_account_at_sync(udid, "a@x.com", now - Duration::days(30 - i as i64))
+                .unwrap();
+        }
+
+        assert_eq!(store.home_account_for_device("p3"), Some("a@x.com"));
+        assert_eq!(store.home_account_for_device("p1"), Some("a@x.com"));
+        // Replaced by three newer phones since.
+        assert_eq!(store.home_account_for_device("oldest"), None);
+    }
+
+    #[test]
+    fn pairings_are_seeded_from_entries_already_on_disk_before_they_age_out() {
+        let now = Utc::now();
+        let mut store = store_with(&["a@x.com"]);
+        // Written by a build that did not keep pairings, and already past the week.
+        install(&mut store, "d0", "a@x.com", now - Duration::days(AUTO_ACCOUNT_WINDOW_DAYS + 2));
+        install(&mut store, "manual-full:a@x.com:0", "a@x.com", now);
+
+        assert!(store.tidy_device_entries(now));
+        assert!(!store.device_accounts.contains_key("d0"));
+        assert_eq!(store.home_account_for_device("d0"), Some("a@x.com"));
+        // Marks are not phones.
+        assert!(!store.device_homes.contains_key("manual-full:a@x.com:0"));
+    }
+
+    #[test]
+    fn removing_an_account_forgets_its_phones_and_case_merges_keep_them() {
+        let now = Utc::now();
+        let mut store = store_with(&["A@x.com", "b@x.com"]);
+        store.record_device_account_at_sync("d1", "A@x.com", now).unwrap();
+        store.record_device_account_at_sync("d2", "b@x.com", now).unwrap();
+
+        // Signing in again under a different case keeps the pairing.
+        store.insert_account(account("a@x.com"));
+        assert_eq!(store.home_account_for_device("d1"), Some("a@x.com"));
+
+        store.accounts_remove_sync("b@x.com").unwrap();
+        assert_eq!(store.home_account_for_device("d2"), None);
     }
 
     #[test]
