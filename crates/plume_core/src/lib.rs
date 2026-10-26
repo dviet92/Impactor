@@ -4,7 +4,9 @@ mod utils;
 
 pub use apple_codesign::{AppleCodesignError, SettingsScope, SigningSettings, UnifiedSigner};
 
-pub use omnisette::{AnisetteConfiguration, WINDOWS_ANISETTE_URL_V3, WINDOWS_CLIENT_INFO};
+pub use omnisette::{
+    AnisetteConfiguration, MAC_ANISETTE_URL_V3, WINDOWS_ANISETTE_URL_V3, WINDOWS_CLIENT_INFO,
+};
 
 pub use utils::{CertificateIdentity, MachO, MachOExt, MobileProvision};
 

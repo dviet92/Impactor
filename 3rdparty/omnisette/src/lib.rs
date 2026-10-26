@@ -99,6 +99,17 @@ pub const DEFAULT_ANISETTE_URL: &str = "https://ani.f1sh.me/";
 
 pub const DEFAULT_ANISETTE_URL_V3: &str = "https://ani.sidestore.app";
 
+/// An anisette v3 server backed by real Macs, which advertises a Mac `akd`
+/// client from `/v3/client_info`. What upstream Impactor 2.7.2 (7f98856) made
+/// its default after the Windows claim through [`DEFAULT_ANISETTE_URL_V3`]
+/// stopped working for some sign-ins; its identities are sent with the
+/// server's own client info (d042f03).
+///
+/// Not the default here: [`DEFAULT_ANISETTE_URL_V3`] stays what accounts from
+/// before profiles were provisioned against, since their tokens only work
+/// with those identities.
+pub const MAC_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";
+
 /// An anisette v3 server whose identities are provisioned as a Windows (iTunes)
 /// client, and which advertises that same client from `/v3/client_info`.
 ///

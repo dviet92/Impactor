@@ -127,9 +127,6 @@ impl AnisetteState {
 }
 pub struct AnisetteClient {
     client_info: AnisetteClientInfo,
-    /// What `lookup` is sent with. Upstream Impactor keeps the Mac `akd` claim
-    /// there even when provisioning claims Windows (321eac4).
-    lookup_client_info: String,
     url: String,
     /// Built once and reused. Each request still opens its own connection (see
     /// `make_reqwest`); what is saved is rebuilding the TLS stack three times
@@ -331,9 +328,7 @@ impl AnisetteClient {
             .json::<AnisetteClientInfo>()
             .await?;
 
-        let lookup_client_info = match client_info {
-            // Upstream Impactor 321eac4 / 88e0f3c: provision as the given
-            // client, but look the URLs up as the Mac `akd` client.
+        match client_info {
             Some(claimed) => {
                 log::info!(
                     "anisette server advertises client info {:?}; provisioning as {:?}",
@@ -341,8 +336,8 @@ impl AnisetteClient {
                     claimed
                 );
                 advertised.client_info = claimed.to_string();
-                crate::adi_proxy::CLIENT_INFO_HEADER.to_string()
             }
+            // Upstream Impactor d042f03: the server's own claim, as made.
             None => {
                 let accepted = accepted_client_info(&advertised.client_info);
                 if accepted != advertised.client_info {
@@ -353,13 +348,11 @@ impl AnisetteClient {
                     );
                     advertised.client_info = accepted;
                 }
-                advertised.client_info.clone()
             }
-        };
+        }
 
         Ok(AnisetteClient {
             client_info: advertised,
-            lookup_client_info,
             url,
             http,
         })
@@ -410,7 +403,9 @@ impl AnisetteClient {
                 state,
                 self.http
                     .get("https://gsa.apple.com/grandslam/GsService2/lookup"),
-                &self.lookup_client_info,
+                // Always the Mac `akd` client, whatever the identity is
+                // provisioned as (upstream Impactor's LOOKUP_CLIENT_INFO).
+                crate::adi_proxy::CLIENT_INFO_HEADER,
             )
             .send()
             .await?;
@@ -881,23 +876,24 @@ mod tests {
         Ok(())
     }
 
-    /// Creates two throwaway Windows identities against Apple, the second with
-    /// `lookup` remembered. Network, and not quick: run by hand with
-    /// `cargo test -p plumeimpactor -p omnisette provisions_windows -- --ignored --nocapture`.
+    /// Creates two throwaway identities against Apple the way a new sign-in
+    /// does (Mac server, its own client info), the second with `lookup`
+    /// remembered. Network, and not quick: run by hand with
+    /// `cargo test -p plumeimpactor -p omnisette provisions_sign_in -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
-    async fn provisions_windows_identities() -> Result<(), AnisetteError> {
+    async fn provisions_sign_in_identities() -> Result<(), AnisetteError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         crate::tests::init_logger();
 
         for round in 0..2 {
-            let dir = std::env::temp_dir().join(format!("omnisette-windows-test-{round}"));
+            let dir = std::env::temp_dir().join(format!("omnisette-sign-in-test-{round}"));
             let _ = std::fs::remove_dir_all(&dir);
             let mut provider = RemoteAnisetteProviderV3::new(
-                DEFAULT_ANISETTE_URL_V3.to_string(),
+                crate::MAC_ANISETTE_URL_V3.to_string(),
                 dir.clone(),
                 "0".to_string(),
-                Some(crate::WINDOWS_CLIENT_INFO.to_string()),
+                None,
             );
             let started = std::time::Instant::now();
             let mut outcome = Err(AnisetteError::ProvisioningTimeout);

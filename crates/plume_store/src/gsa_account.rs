@@ -35,7 +35,7 @@ pub struct GsaAccount {
     last_install_at: Option<DateTime<Utc>>,
     /// Which anisette source this account signed in through: `None` for the
     /// original one (`ani.sidestore.app`, state under `anisette/`), or a named
-    /// profile such as `"windows"` (see `defaults::anisette_config_for` in the
+    /// profile such as `"mac"` or `"windows"` (see `defaults::anisette_config_for` in the
     /// app). Fixed at sign-in for the same reason as `identity_group`: the
     /// tokens only work with the identity that obtained them, so an account
     /// keeps signing through the source it was signed in with.
