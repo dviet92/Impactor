@@ -227,6 +227,10 @@ impl Account {
     ///   identity; the request just came too soon. Wait a real interval (what
     ///   `Retry-After` says, or a growing default) and try again, twice. Five
     ///   seconds later is not a retry, it is another hit on the counter.
+    ///
+    /// A request that got no answer at all (connection reset or dropped,
+    /// typically by a proxy) is not a refusal and is tried again twice, a few
+    /// seconds apart.
     async fn login_email_pass_retrying(
         &mut self,
         username: &str,
@@ -242,11 +246,48 @@ impl Account {
         let base = crate::net::rate_limit_wait();
         let rate_limit_waits: [Duration; 2] = [base, base * 2];
 
+        /// A connection that died mid-exchange (no answer at all) is tried
+        /// again this many times, this far apart. It is the route failing --
+        /// usually a proxy dropping the connection -- not Apple refusing, so a
+        /// fresh exchange on a fresh connection tends to get through.
+        const CONNECTION_RETRIES: usize = 2;
+        const CONNECTION_RETRY_WAIT: Duration = Duration::from_secs(3);
+
         let mut busy_retried = false;
         let mut rate_limit_hits = 0usize;
+        let mut connection_retries = 0usize;
 
         loop {
             match self.login_email_pass(username, password).await {
+                Err(Error::Reqwest(e)) if e.is_connect() || e.is_request() || e.is_timeout() => {
+                    let cause = super::error_chain(&e);
+                    let through_proxy = crate::net::proxy().is_some();
+                    if connection_retries >= CONNECTION_RETRIES {
+                        return Err(Error::AuthSrpWithMessage(
+                            -1,
+                            if through_proxy {
+                                format!(
+                                    "The connection to Apple kept dropping during sign-in ({cause}). \
+                                     This is not a wrong password: the proxy is closing the \
+                                     connection. Try another proxy, or turn the proxy off in the \
+                                     Connection tab."
+                                )
+                            } else {
+                                format!(
+                                    "The connection to Apple kept dropping during sign-in ({cause}). \
+                                     This is not a wrong password. Check the network and try again."
+                                )
+                            },
+                        ));
+                    }
+                    connection_retries += 1;
+                    log::warn!(
+                        "GSA connection lost ({cause}){}; signing in again in {}s (retry {connection_retries} of {CONNECTION_RETRIES})",
+                        if through_proxy { " through the proxy" } else { "" },
+                        CONNECTION_RETRY_WAIT.as_secs()
+                    );
+                    tokio::time::sleep(CONNECTION_RETRY_WAIT).await;
+                }
                 Err(Error::AppleBusy(detail)) => {
                     if busy_retried {
                         return Err(Error::AuthSrpWithMessage(

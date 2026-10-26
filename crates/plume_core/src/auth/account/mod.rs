@@ -26,7 +26,14 @@ pub async fn parse_response(
     let res = match res {
         Ok(res) => res,
         Err(e) => {
-            log::error!("[gsa {step}] no response at all: {e}");
+            // reqwest's own message is only "error sending request"; the cause
+            // (reset by Apple, dropped by the proxy, TLS, timeout) is in the
+            // source chain.
+            log::error!(
+                "[gsa {step}] no response at all: {}{}",
+                error_chain(&e),
+                if crate::net::proxy().is_some() { " (through the proxy)" } else { "" }
+            );
             return Err(e.into());
         }
     };
@@ -81,6 +88,22 @@ pub async fn parse_response(
             Err(crate::Error::Parse)
         }
     }
+}
+
+/// An error and every cause under it, as one line: `a: b: c`.
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        // hyper and reqwest often repeat the cause in their own message.
+        if !line.contains(&cause_text) {
+            line.push_str(": ");
+            line.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    line
 }
 
 /// The `Retry-After` header as a duration, when Apple sends one in seconds.
