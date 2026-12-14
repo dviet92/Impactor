@@ -347,6 +347,44 @@ impl AccountProblem {
     }
 }
 
+/// Takes an account whose session Apple refused out of use until it is signed
+/// in again, in this run and the ones after it.
+fn retire_until_sign_in(store: &mut plume_store::AccountStore, email: &str) {
+    if let Err(e) = store.mark_sign_in_needed_sync(email) {
+        log::warn!("Failed to save that {email} needs signing in again: {e}");
+    }
+}
+
+/// Why no Apple ID could be found for a device before any was tried.
+fn no_account_reason(store: &plume_store::AccountStore) -> String {
+    if !store.auto_select_account() {
+        return match store.selected_account() {
+            Some(account) if account.sign_in_needed() => format!(
+                "{} needs signing in again; sign in or tick another Apple ID in Settings",
+                account.email()
+            ),
+            _ => "no Apple ID selected in Settings".to_string(),
+        };
+    }
+
+    let waiting = store.accounts_needing_sign_in();
+    if waiting > 0 {
+        return format!(
+            "no Apple ID left to use: {waiting} need signing in again in Settings, \
+             and any others already carry {} devices in the last {} days",
+            plume_store::AUTO_ACCOUNT_MAX_DEVICES,
+            plume_store::AUTO_ACCOUNT_WINDOW_DAYS
+        );
+    }
+
+    format!(
+        "every Apple ID already carries {} devices in the last {} days; \
+         remove a device from one, or add another Apple ID",
+        plume_store::AUTO_ACCOUNT_MAX_DEVICES,
+        plume_store::AUTO_ACCOUNT_WINDOW_DAYS
+    )
+}
+
 /// Drops the `[URL: ...]` tail the developer API errors carry.
 ///
 /// It is the same eighty characters on every failure and pushes the part that
@@ -698,15 +736,8 @@ async fn run_install_batch_serial(
                         "no Apple ID left with room for this device (tried {})",
                         refused.len()
                     )
-                } else if auto_select {
-                    format!(
-                        "every Apple ID already carries {} devices in the last {} days; \
-                         remove a device from one, or add another Apple ID",
-                        plume_store::AUTO_ACCOUNT_MAX_DEVICES,
-                        plume_store::AUTO_ACCOUNT_WINDOW_DAYS
-                    )
                 } else {
-                    "no Apple ID selected in Settings".to_string()
+                    no_account_reason(store)
                 });
             }
 
@@ -755,13 +786,16 @@ async fn run_install_batch_serial(
             // instead of giving up here. With auto-select off the user picked
             // the account deliberately and swapping it behind their back would
             // be wrong.
-            let problem = if auto_select && account.is_some() {
-                AccountProblem::detect(&e)
-            } else {
-                None
-            };
+            let problem = account.as_ref().and_then(|_| AccountProblem::detect(&e));
 
-            let Some(problem) = problem else {
+            // Remembered whichever way the account was chosen: it signs
+            // nothing until it is signed in again.
+            if let (Some(AccountProblem::SessionExpired), Some(account)) = (problem, &account) {
+                needs_sign_in.insert(account.email().clone());
+                retire_until_sign_in(store, account.email());
+            }
+
+            let Some(problem) = problem.filter(|_| auto_select) else {
                 break Err(e);
             };
 
@@ -775,7 +809,6 @@ async fn run_install_batch_serial(
             let message = match problem {
                 AccountProblem::Full => format!("{email} is full, trying another Apple ID..."),
                 AccountProblem::SessionExpired => {
-                    needs_sign_in.insert(email.clone());
                     format!("{email} needs signing in again, trying another Apple ID...")
                 }
             };
@@ -1017,12 +1050,8 @@ async fn run_install_batch_grouped(
         pending.clear();
 
         if !unplanned.is_empty() {
-            let reason = format!(
-                "no Apple ID has room for this device (each carries {} devices in {} days)",
-                plume_store::AUTO_ACCOUNT_MAX_DEVICES,
-                plume_store::AUTO_ACCOUNT_WINDOW_DAYS
-            );
             let mut guard = shared.lock().await;
+            let reason = no_account_reason(&guard);
             record_failures(&mut guard, &mut failures, &unplanned, &reason);
         }
 
@@ -1163,13 +1192,16 @@ async fn run_install_batch_grouped(
                 // full or stale is worth swapping for another, exactly as the
                 // device-at-a-time path does.
                 GroupOutcome::NotSigned(e) => {
-                    let problem = if auto_select && email.is_some() {
-                        AccountProblem::detect(&e)
-                    } else {
-                        None
-                    };
+                    let problem = email.as_ref().and_then(|_| AccountProblem::detect(&e));
 
-                    let Some(problem) = problem else {
+                    // Remembered whichever way the account was chosen: it
+                    // signs nothing until it is signed in again.
+                    if let (Some(AccountProblem::SessionExpired), Some(email)) = (problem, &email) {
+                        needs_sign_in.insert(email.clone());
+                        retire_until_sign_in(&mut *shared.lock().await, email);
+                    }
+
+                    let Some(problem) = problem.filter(|_| auto_select) else {
                         let message = tidy_error(&e);
                         log::error!("Signing failed for {} device(s): {e}", group.len());
                         let mut guard = shared.lock().await;
@@ -1188,12 +1220,9 @@ async fn run_install_batch_grouped(
                         AccountProblem::Full => {
                             format!("{email} is full, moving its devices to another Apple ID")
                         }
-                        AccountProblem::SessionExpired => {
-                            needs_sign_in.insert(email.clone());
-                            format!(
-                                "{email} needs signing in again, moving its devices to another Apple ID"
-                            )
-                        }
+                        AccountProblem::SessionExpired => format!(
+                            "{email} needs signing in again, moving its devices to another Apple ID"
+                        ),
                     };
                     lanes::close(lane, false, message.clone());
                     for device in &group {
@@ -1253,9 +1282,10 @@ fn plan_groups(
     if !auto_select {
         let Some(email) = store
             .selected_account()
+            .filter(|account| !account.sign_in_needed())
             .map(|account| account.email().clone())
         else {
-            return Err("no Apple ID selected in Settings".to_string());
+            return Err(no_account_reason(store));
         };
 
         if refused.contains(&email) {
@@ -1269,12 +1299,7 @@ fn plan_groups(
     let (planned, unassigned) = store.plan_device_accounts(&udids, refused);
 
     if planned.is_empty() {
-        return Err(format!(
-            "every Apple ID already carries {} devices in the last {} days; \
-             remove a device from one, or add another Apple ID",
-            plume_store::AUTO_ACCOUNT_MAX_DEVICES,
-            plume_store::AUTO_ACCOUNT_WINDOW_DAYS
-        ));
+        return Err(no_account_reason(store));
     }
 
     let pick = |udids: &[String]| -> Vec<Device> {

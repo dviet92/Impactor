@@ -559,6 +559,37 @@ impl AccountStore {
         })
     }
 
+    /// Records that Apple no longer accepts `email`'s stored session.
+    ///
+    /// From then on no install is given this account, in this run or a later
+    /// one, until it is signed in again ([`GsaAccount::sign_in_needed`]).
+    pub fn mark_sign_in_needed_sync(&mut self, email: &str) -> Result<(), Error> {
+        let Some(account) = self.accounts.get_mut(email) else {
+            return Ok(());
+        };
+
+        account.set_sign_in_needed(true);
+        self.save_sync()
+    }
+
+    /// How many accounts are out of use until they are signed in again.
+    pub fn accounts_needing_sign_in(&self) -> usize {
+        self.accounts
+            .values()
+            .filter(|account| account.sign_in_needed())
+            .count()
+    }
+
+    /// Whether an install may be given `email`: it is stored, this run has not
+    /// `refused` it, and Apple still accepts its session.
+    fn is_usable(&self, email: &str, refused: &HashSet<String>) -> bool {
+        !refused.contains(email)
+            && self
+                .accounts
+                .get(email)
+                .is_some_and(|account| !account.sign_in_needed())
+    }
+
     /// The account list's spelling of `email`, which is the one the device
     /// entries are written under. `None` when no such account is stored.
     fn stored_email(&self, email: &str) -> Option<String> {
@@ -964,6 +995,8 @@ impl AccountStore {
     ///    auto-select never leaves the user with nothing at all.
     ///
     /// With auto-select off it is always the ticked account.
+    ///
+    /// Either way an account waiting to be signed in again is never returned.
     pub fn auto_account_for_device(
         &self,
         udid: Option<&str>,
@@ -991,13 +1024,13 @@ impl AccountStore {
             .get(udid)
             .filter(|entry| entry.is_within(cutoff))
             .map(DeviceAccountEntry::email)
-            .filter(|email| self.accounts.contains_key(*email) && !refused.contains(*email))
+            .filter(|email| self.is_usable(email, refused))
         {
             return Some(email.to_string());
         }
 
         self.home_account_for_device(udid)
-            .filter(|email| self.accounts.contains_key(*email) && !refused.contains(*email))
+            .filter(|email| self.is_usable(email, refused))
             .filter(|email| self.has_device_room(email, cutoff))
             .map(str::to_string)
     }
@@ -1018,10 +1051,10 @@ impl AccountStore {
         refused: &HashSet<String>,
         batch: &HashSet<&str>,
     ) -> Option<&GsaAccount> {
-        let not_refused = |account: &&GsaAccount| !refused.contains(account.email());
+        let usable = |account: &&GsaAccount| self.is_usable(account.email(), refused);
 
         if !self.auto_select_account {
-            return self.selected_account().filter(not_refused);
+            return self.selected_account().filter(usable);
         }
 
         let cutoff = Self::window_cutoff(now);
@@ -1048,7 +1081,7 @@ impl AccountStore {
         let mut candidates: Vec<Candidate<'_>> = self
             .accounts
             .iter()
-            .filter(|(email, _)| !refused.contains(*email))
+            .filter(|(email, _)| self.is_usable(email, refused))
             .map(|(email, account)| {
                 let used = self.devices_installed_since(email, cutoff);
                 let promised = self.slots_promised_elsewhere(email, batch, cutoff);
@@ -1101,7 +1134,7 @@ impl AccountStore {
         //    returns it before we get here, and re-signing a device the account
         //    already carries takes no new slot.
         self.selected_account()
-            .filter(not_refused)
+            .filter(usable)
             .filter(|account| self.has_device_room(account.email(), cutoff))
     }
 
@@ -1563,6 +1596,46 @@ mod tests {
         assert!(!store.account_is_marked_full("a@x.com"));
         store.tidy_device_entries(now);
         assert_eq!(store.remaining_device_slots("a@x.com"), AUTO_ACCOUNT_MAX_DEVICES);
+    }
+
+    #[test]
+    fn an_account_needing_sign_in_is_skipped_until_it_signs_in() {
+        let now = Utc::now();
+        let none = HashSet::new();
+        let mut store = store_with(&["a@x.com", "b@x.com"]);
+        let picked = |store: &AccountStore, udid: &str| {
+            store
+                .auto_account_for_device(Some(udid), now, &none)
+                .map(|account| account.email().clone())
+        };
+
+        // "d0" is inside its week on the account and "d1" belongs with it from
+        // before; neither is a reason to go back to a dead session.
+        store.record_device_account_at_sync("d0", "a@x.com", now).unwrap();
+        store.remember_home("d1", "a@x.com", now - Duration::days(AUTO_ACCOUNT_WINDOW_DAYS + 1));
+        assert_eq!(picked(&store, "d0").as_deref(), Some("a@x.com"));
+        assert_eq!(picked(&store, "d1").as_deref(), Some("a@x.com"));
+
+        store.mark_sign_in_needed_sync("a@x.com").unwrap();
+        assert_eq!(store.accounts_needing_sign_in(), 1);
+        for udid in ["d0", "d1", "new"] {
+            assert_eq!(picked(&store, udid).as_deref(), Some("b@x.com"));
+        }
+
+        // The mark is on disk, so a restart does not bring the account back.
+        let json = serde_json::to_string(&store).unwrap();
+        let mut store: AccountStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(picked(&store, "d0").as_deref(), Some("b@x.com"));
+
+        // With auto-select off the ticked account is not used either.
+        store.auto_select_account = false;
+        assert_eq!(picked(&store, "d0"), None);
+        store.auto_select_account = true;
+
+        // Signing in again, however the address is typed, puts it back.
+        store.insert_account(account("A@X.com"));
+        assert_eq!(store.accounts_needing_sign_in(), 0);
+        assert_eq!(picked(&store, "d0").as_deref(), Some("A@X.com"));
     }
 
     #[test]

@@ -43,6 +43,13 @@ pub struct GsaAccount {
     /// keeps signing through the source it was signed in with.
     #[serde(default)]
     anisette_profile: Option<String>,
+    /// Apple refused this account's stored session, so it signs nothing until
+    /// it is signed in again.
+    ///
+    /// Nothing clears this by hand: signing in builds a new record, which
+    /// starts without it.
+    #[serde(default)]
+    sign_in_needed: bool,
 }
 
 impl GsaAccount {
@@ -63,6 +70,7 @@ impl GsaAccount {
             identity_group: None,
             last_install_at: None,
             anisette_profile: None,
+            sign_in_needed: false,
         }
     }
     pub fn email(&self) -> &String {
@@ -106,6 +114,12 @@ impl GsaAccount {
     }
     pub fn set_anisette_profile(&mut self, profile: Option<String>) {
         self.anisette_profile = profile;
+    }
+    pub fn sign_in_needed(&self) -> bool {
+        self.sign_in_needed
+    }
+    pub fn set_sign_in_needed(&mut self, needed: bool) {
+        self.sign_in_needed = needed;
     }
 }
 

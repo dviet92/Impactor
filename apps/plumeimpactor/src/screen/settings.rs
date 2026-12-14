@@ -44,6 +44,21 @@ const CAP_FULL_ON_PRIMARY: iced::Color = iced::Color {
     a: 1.0,
 };
 
+/// Orange is an account Apple wants signed in again: no install uses it until
+/// then, whatever slots it has left.
+const SIGN_IN_NEEDED: iced::Color = iced::Color {
+    r: 1.0,
+    g: 0.68,
+    b: 0.20,
+    a: 1.0,
+};
+const SIGN_IN_NEEDED_ON_PRIMARY: iced::Color = iced::Color {
+    r: 0.42,
+    g: 0.20,
+    b: 0.0,
+    a: 1.0,
+};
+
 /// A row cell at the list's text size, tinted when there is a colour to apply
 /// and left to the theme when there is not.
 fn cell(value: String, color: Option<iced::Color>) -> Text<'static> {
@@ -288,21 +303,33 @@ impl SettingsScreen {
                     // colours the row by it. Red is "full for now", not "bad":
                     // the account is fine, it is just out of slots until its
                     // oldest install turns seven days old.
-                    let cap_color = store.auto_select_account().then(|| {
-                        match (store.remaining_device_slots(email) > 0, selected) {
-                            (true, false) => CAP_FREE,
-                            (false, false) => CAP_FULL,
-                            (true, true) => CAP_FREE_ON_PRIMARY,
-                            (false, true) => CAP_FULL_ON_PRIMARY,
-                        }
-                    });
+                    let row_color = if account.sign_in_needed() {
+                        Some(if selected {
+                            SIGN_IN_NEEDED_ON_PRIMARY
+                        } else {
+                            SIGN_IN_NEEDED
+                        })
+                    } else {
+                        store.auto_select_account().then(|| {
+                            match (store.remaining_device_slots(email) > 0, selected) {
+                                (true, false) => CAP_FREE,
+                                (false, false) => CAP_FULL,
+                                (true, true) => CAP_FREE_ON_PRIMARY,
+                                (false, true) => CAP_FULL_ON_PRIMARY,
+                            }
+                        })
+                    };
 
                     // Counters, kept to a glance rather than a sentence. With
                     // auto-select on: devices still free of the three-device
                     // cap. Then which device identity signed this account in
                     // (numbered from 1 for people, stored from 0).
                     let mut status = String::new();
-                    if store.auto_select_account() {
+                    if account.sign_in_needed() {
+                        // In place of the slots and the identity: none of the
+                        // slots can be used, and signing in brings a new one.
+                        status.push_str(&t!("settings_sign_in_needed"));
+                    } else if store.auto_select_account() {
                         status.push_str(&t!(
                             "settings_account_slots_left",
                             left = store.remaining_device_slots(email),
@@ -318,7 +345,10 @@ impl SettingsScreen {
                         }
                         status.push_str(&t!("settings_marked_full"));
                     }
-                    if let Some(group) = account.identity_group() {
+                    if let Some(group) = account
+                        .identity_group()
+                        .filter(|_| !account.sign_in_needed())
+                    {
                         if !status.is_empty() {
                             status.push(' ');
                         }
@@ -336,11 +366,11 @@ impl SettingsScreen {
 
                     let account_button = button(
                         row![
-                            cell(format!("{}{}", marker, account.email()), cap_color)
+                            cell(format!("{}{}", marker, account.email()), row_color)
                                 .width(Fill)
                                 .align_x(Alignment::Start),
-                            cell(status, cap_color),
-                            cell(last_install, cap_color)
+                            cell(status, row_color),
+                            cell(last_install, row_color)
                                 .width(84.0)
                                 .align_x(Alignment::End),
                         ]
