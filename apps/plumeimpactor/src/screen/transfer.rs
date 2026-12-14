@@ -1,80 +1,45 @@
-//! The export and import dialogs over the accounts page. What goes into the
+//! The export dialog over the accounts page, and importing. What goes into the
 //! file, and how it is taken in, is [`crate::transfer`].
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::Length::Fill;
-use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Task};
 use rust_i18n::t;
 
 use super::Impactor;
-use crate::transfer::{Bundle, EXTENSION, Error, PASSWORD_MIN_CHARS};
+use crate::transfer::{Bundle, EXTENSION, Error, Imported};
 use crate::{appearance, defaults};
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum Message {
-    ShowExport,
     ShowImport,
     /// The file to import, once picked; `None` when the dialog was dismissed.
     FilePicked(Option<PathBuf>),
+
+    ShowExport,
     ToggleAccount(String),
     SetAll(bool),
-    PasswordEdited(String),
-    RepeatEdited(String),
+    ToggleRemoveAfter(bool),
     Confirm,
     Cancel,
-    /// `None` when the save dialog was dismissed.
-    Exported(Result<Option<PathBuf>, Error>),
-    Opened(Result<Bundle, Error>),
+    /// Where the file went, `None` when the save dialog was dismissed, and the
+    /// accounts to remove now that it is written: fixed when the file was put
+    /// together, so a tick changed since cannot remove one that is not in it.
+    Exported(Result<Option<PathBuf>, Error>, Vec<String>),
 }
 
-impl std::fmt::Debug for Message {
-    /// Hand written so a derived `Debug` can never put a password in a log.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("transfer::Message")
-    }
-}
-
-enum Kind {
-    Export { selected: BTreeSet<String> },
-    Import { file: PathBuf },
-}
-
-/// Open state of either dialog.
+/// Open state of the export dialog.
+#[derive(Default)]
 pub struct Prompt {
-    kind: Kind,
-    password: String,
-    repeat: String,
+    selected: BTreeSet<String>,
+    /// Take the accounts off this computer once the file is written.
+    remove_after: bool,
     error: Option<String>,
-    /// Encrypting, decrypting, or waiting on the save dialog.
+    /// The save dialog is up.
     busy: bool,
-}
-
-impl Prompt {
-    fn new(kind: Kind) -> Self {
-        Self {
-            kind,
-            password: String::new(),
-            repeat: String::new(),
-            error: None,
-            busy: false,
-        }
-    }
-}
-
-/// Runs `work` off the UI thread; stretching the password takes seconds in a
-/// debug build.
-async fn on_thread<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
-    let (tx, rx) = iced::futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    rx.await
-        .unwrap_or_else(|_| Err(Error::Io("the worker thread stopped".to_string())))
 }
 
 fn show_result(title: String, description: String) {
@@ -88,21 +53,25 @@ fn show_result(title: String, description: String) {
     });
 }
 
+/// Writes the export and reads it back: the accounts may be removed from here
+/// on the strength of this file.
+fn write_checked(path: &Path, contents: &[u8]) -> Result<(), Error> {
+    let io = |error: std::io::Error| Error::Io(format!("{}: {error}", path.display()));
+
+    std::fs::write(path, contents).map_err(io)?;
+    if std::fs::read(path).map_err(io)? != contents {
+        return Err(io(std::io::Error::other("the file was not written whole")));
+    }
+    Ok(())
+}
+
+fn listed(emails: &[String]) -> impl Iterator<Item = String> {
+    emails.iter().map(|email| format!("  {email}"))
+}
+
 impl Impactor {
     pub(super) fn update_transfer(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::ShowExport => {
-                // Start from the account ticked in the list, the likeliest one.
-                let selected = self
-                    .account_store
-                    .as_ref()
-                    .and_then(|store| store.selected_account())
-                    .map(|account| account.email().clone())
-                    .into_iter()
-                    .collect();
-                self.transfer = Some(Prompt::new(Kind::Export { selected }));
-                Task::none()
-            }
             Message::ShowImport => Task::perform(
                 async {
                     rfd::AsyncFileDialog::new()
@@ -114,195 +83,214 @@ impl Impactor {
                 },
                 Message::FilePicked,
             ),
-            Message::FilePicked(file) => {
-                if let Some(file) = file {
-                    self.transfer = Some(Prompt::new(Kind::Import { file }));
-                }
+            Message::FilePicked(None) => Task::none(),
+            Message::FilePicked(Some(file)) => {
+                let description = if self.accounts_in_use() {
+                    t!("transfer_wait_for_run").to_string()
+                } else {
+                    match self.import_accounts(&file) {
+                        Ok(imported) => {
+                            let mut lines =
+                                vec![
+                                    t!("transfer_import_added", count = imported.added.len())
+                                        .to_string(),
+                                ];
+                            lines.extend(listed(&imported.added));
+                            if !imported.skipped.is_empty() {
+                                lines.push(String::new());
+                                lines.push(
+                                    t!("transfer_import_skipped", count = imported.skipped.len())
+                                        .to_string(),
+                                );
+                                lines.extend(listed(&imported.skipped));
+                            }
+                            lines.join("\n")
+                        }
+                        Err(error) => {
+                            log::error!("Failed to import accounts: {error}");
+                            error.to_string()
+                        }
+                    }
+                };
+                show_result(t!("transfer_import_title").to_string(), description);
+                Task::none()
+            }
+
+            Message::ShowExport => {
+                // Start from the account ticked in the list, the likeliest one.
+                let selected = self
+                    .account_store
+                    .as_ref()
+                    .and_then(|store| store.selected_account())
+                    .map(|account| account.email().clone())
+                    .into_iter()
+                    .collect();
+                self.transfer = Some(Prompt {
+                    selected,
+                    ..Default::default()
+                });
                 Task::none()
             }
             Message::Cancel => {
                 self.transfer = None;
                 Task::none()
             }
-            Message::Confirm => self.confirm_transfer(),
-            Message::Exported(result) => {
-                let Some(prompt) = &mut self.transfer else {
-                    return Task::none();
-                };
-                prompt.busy = false;
-                match result {
-                    Ok(None) => {}
-                    Ok(Some(path)) => {
-                        self.transfer = None;
-                        show_result(
-                            t!("transfer_export_title").to_string(),
-                            t!("transfer_exported", path = path.display()).to_string(),
-                        );
-                    }
-                    Err(error) => {
-                        log::error!("Failed to export accounts: {error}");
-                        prompt.error = Some(error.to_string());
+            Message::ToggleAccount(email) => {
+                if let Some(prompt) = &mut self.transfer {
+                    prompt.error = None;
+                    if !prompt.selected.remove(&email) {
+                        prompt.selected.insert(email);
                     }
                 }
                 Task::none()
             }
-            Message::Opened(result) => {
-                let imported = result.and_then(|bundle| {
-                    // The file on disk is what a run or the refresh daemon
-                    // last wrote; this window's copy may be behind it.
-                    let mut store = Self::init_account_store_sync();
-                    let imported = bundle.install(&defaults::get_data_path(), &mut store);
-                    self.account_store = Some(store);
-                    imported
-                });
+            Message::SetAll(all) => {
+                if let (Some(prompt), Some(store)) = (&mut self.transfer, &self.account_store) {
+                    prompt.error = None;
+                    prompt.selected.clear();
+                    if all {
+                        prompt.selected.extend(store.accounts().keys().cloned());
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleRemoveAfter(remove) => {
+                if let Some(prompt) = &mut self.transfer {
+                    prompt.error = None;
+                    prompt.remove_after = remove;
+                }
+                Task::none()
+            }
+            Message::Confirm => self.confirm_export(),
+            Message::Exported(result, to_remove) => {
+                if let Some(prompt) = &mut self.transfer {
+                    prompt.busy = false;
+                }
 
-                match imported {
-                    Ok(imported) => {
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(path)) => {
                         self.transfer = None;
 
                         let mut lines = vec![
-                            t!("transfer_import_added", count = imported.added.len()).to_string(),
+                            t!("transfer_exported", path = path.display()).to_string(),
+                            String::new(),
                         ];
-                        lines.extend(imported.added.iter().map(|email| format!("  {email}")));
-                        if !imported.skipped.is_empty() {
-                            lines.push(String::new());
-                            lines.push(
-                                t!("transfer_import_skipped", count = imported.skipped.len())
-                                    .to_string(),
-                            );
-                            lines.extend(imported.skipped.iter().map(|email| format!("  {email}")));
+                        if to_remove.is_empty() {
+                            lines.push(t!("transfer_keep_on_one").to_string());
+                        } else {
+                            let removed = self.remove_accounts(&to_remove);
+                            lines.push(t!("transfer_removed", count = removed.len()).to_string());
+                            lines.extend(listed(&removed));
                         }
-                        show_result(t!("transfer_import_title").to_string(), lines.join("\n"));
+                        show_result(t!("transfer_export_title").to_string(), lines.join("\n"));
                     }
                     Err(error) => {
-                        log::error!("Failed to import accounts: {error}");
+                        log::error!("Failed to export accounts: {error}");
                         if let Some(prompt) = &mut self.transfer {
-                            prompt.busy = false;
                             prompt.error = Some(error.to_string());
                         }
                     }
                 }
                 Task::none()
             }
-            edit => {
-                let emails: Vec<String> = self
-                    .account_store
-                    .as_ref()
-                    .map(|store| store.accounts().keys().cloned().collect())
-                    .unwrap_or_default();
-                let Some(prompt) = &mut self.transfer else {
-                    return Task::none();
-                };
-                prompt.error = None;
-
-                match (edit, &mut prompt.kind) {
-                    (Message::PasswordEdited(password), _) => prompt.password = password,
-                    (Message::RepeatEdited(repeat), _) => prompt.repeat = repeat,
-                    (Message::ToggleAccount(email), Kind::Export { selected }) => {
-                        if !selected.remove(&email) {
-                            selected.insert(email);
-                        }
-                    }
-                    (Message::SetAll(all), Kind::Export { selected }) => {
-                        selected.clear();
-                        if all {
-                            selected.extend(emails);
-                        }
-                    }
-                    _ => {}
-                }
-                Task::none()
-            }
         }
     }
 
-    fn confirm_transfer(&mut self) -> Task<Message> {
+    /// Whether something is running that writes the account list from a copy
+    /// of its own, and would undo what is added or removed meanwhile.
+    fn accounts_in_use(&self) -> bool {
+        self.install_in_flight || self.bulk_queue.is_some()
+    }
+
+    fn import_accounts(&mut self, file: &Path) -> Result<Imported, Error> {
+        let contents = std::fs::read(file)
+            .map_err(|error| Error::Io(format!("{}: {error}", file.display())))?;
+        let bundle = Bundle::from_file(&contents)?;
+
+        // The file on disk is what a run or the refresh daemon last wrote;
+        // this window's copy may be behind it.
+        let mut store = Self::init_account_store_sync();
+        let imported = bundle.install(&defaults::get_data_path(), &mut store);
+        self.account_store = Some(store);
+        imported
+    }
+
+    /// Takes exported accounts off this computer, as the Remove button does.
+    /// Returns the ones that are gone.
+    fn remove_accounts(&mut self, emails: &[String]) -> Vec<String> {
+        let mut store = Self::init_account_store_sync();
+        let mut removed = Vec::new();
+        for email in emails {
+            match store.accounts_remove_sync(email) {
+                Ok(()) => removed.push(email.clone()),
+                Err(error) => log::error!("Failed to remove account after export: {error}"),
+            }
+        }
+        self.account_store = Some(store);
+        removed
+    }
+
+    fn confirm_export(&mut self) -> Task<Message> {
+        let in_use = self.accounts_in_use();
         let Some(prompt) = &mut self.transfer else {
             return Task::none();
         };
         if prompt.busy {
             return Task::none();
         }
-        let password = prompt.password.clone();
 
-        match &prompt.kind {
-            Kind::Export { selected } => {
-                let problem = if selected.is_empty() {
-                    Some(t!("transfer_none_selected"))
-                } else if password.chars().count() < PASSWORD_MIN_CHARS {
-                    Some(t!("transfer_password_short", min = PASSWORD_MIN_CHARS))
-                } else if password != prompt.repeat {
-                    Some(t!("transfer_password_mismatch"))
-                } else {
-                    None
-                };
-                if let Some(problem) = problem {
-                    prompt.error = Some(problem.to_string());
-                    return Task::none();
-                }
-
-                // Gathered before asking where to save, so an account that
-                // cannot be exported is reported while it can be unticked.
-                let emails: Vec<String> = selected.iter().cloned().collect();
-                let store = self.account_store.clone().unwrap_or_default();
-                let bundle = match Bundle::collect(&defaults::get_data_path(), &store, &emails) {
-                    Ok(bundle) => bundle,
-                    Err(error) => {
-                        prompt.error = Some(error.to_string());
-                        return Task::none();
-                    }
-                };
-
-                prompt.error = None;
-                prompt.busy = true;
-                let name = format!("accounts-{}.{EXTENSION}", chrono::Utc::now().format("%Y%m%d"));
-
-                Task::perform(
-                    async move {
-                        let Some(file) = rfd::AsyncFileDialog::new()
-                            .add_filter(t!("transfer_file_type"), &[EXTENSION])
-                            .set_title(t!("transfer_export_title"))
-                            .set_file_name(name)
-                            .save_file()
-                            .await
-                        else {
-                            return Ok(None);
-                        };
-                        let path = file.path().to_path_buf();
-
-                        on_thread(move || {
-                            let sealed = bundle.seal(&password)?;
-                            std::fs::write(&path, sealed)
-                                .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-                            Ok(Some(path))
-                        })
-                        .await
-                    },
-                    Message::Exported,
-                )
-            }
-            Kind::Import { file } => {
-                // Both write the account list from a copy of their own, and
-                // would drop what is imported meanwhile.
-                if self.install_in_flight || self.bulk_queue.is_some() {
-                    prompt.error = Some(t!("transfer_wait_for_run").to_string());
-                    return Task::none();
-                }
-
-                let path = file.clone();
-                prompt.error = None;
-                prompt.busy = true;
-
-                Task::perform(
-                    on_thread(move || {
-                        let file = std::fs::read(&path)
-                            .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-                        Bundle::open(&file, &password)
-                    }),
-                    Message::Opened,
-                )
-            }
+        if prompt.selected.is_empty() {
+            prompt.error = Some(t!("transfer_none_selected").to_string());
+            return Task::none();
         }
+        if prompt.remove_after && in_use {
+            prompt.error = Some(t!("transfer_wait_for_run").to_string());
+            return Task::none();
+        }
+
+        // Gathered before asking where to save, so an account that cannot be
+        // exported is reported while it can be unticked.
+        let emails: Vec<String> = prompt.selected.iter().cloned().collect();
+        let store = self.account_store.clone().unwrap_or_default();
+        let contents = match Bundle::collect(&defaults::get_data_path(), &store, &emails)
+            .and_then(|bundle| bundle.to_file())
+        {
+            Ok(contents) => contents,
+            Err(error) => {
+                prompt.error = Some(error.to_string());
+                return Task::none();
+            }
+        };
+
+        prompt.error = None;
+        prompt.busy = true;
+        let to_remove = if prompt.remove_after {
+            emails
+        } else {
+            Vec::new()
+        };
+        let name = format!(
+            "accounts-{}.{EXTENSION}",
+            chrono::Utc::now().format("%Y%m%d")
+        );
+
+        Task::perform(
+            async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .add_filter(t!("transfer_file_type"), &[EXTENSION])
+                    .set_title(t!("transfer_export_title"))
+                    .set_file_name(name)
+                    .save_file()
+                    .await
+                else {
+                    return Ok(None);
+                };
+                write_checked(file.path(), &contents)?;
+                Ok(Some(file.path().to_path_buf()))
+            },
+            move |result| Message::Exported(result, to_remove.clone()),
+        )
     }
 
     pub(super) fn view_transfer_prompt(&self) -> Element<'_, Message> {
@@ -310,112 +298,64 @@ impl Impactor {
             return container(text("")).into();
         };
 
-        let small = appearance::THEME_FONT_SIZE - 2.0;
-        let password_input = |placeholder: String, value: &str| {
-            text_input(&placeholder, value)
-                .secure(true)
-                .size(appearance::THEME_FONT_SIZE)
-                .width(Fill)
-        };
+        let mut accounts: Vec<_> = self
+            .account_store
+            .iter()
+            .flat_map(|store| store.accounts().values())
+            .collect();
+        accounts.sort_by_key(|account| account.email());
+        let all = !accounts.is_empty() && prompt.selected.len() == accounts.len();
 
-        let mut body = column![].spacing(appearance::THEME_PADDING);
+        let list = accounts.into_iter().fold(
+            column![].spacing(appearance::THEME_PADDING),
+            |list, account| {
+                let email = account.email().clone();
+                let label = if account.sign_in_needed() {
+                    format!("{email} {}", t!("settings_sign_in_needed"))
+                } else {
+                    email.clone()
+                };
+                list.push(
+                    checkbox(prompt.selected.contains(&email))
+                        .label(label)
+                        .on_toggle(move |_| Message::ToggleAccount(email.clone())),
+                )
+            },
+        );
 
-        let start = match &prompt.kind {
-            Kind::Export { selected } => {
-                let mut accounts: Vec<_> = self
-                    .account_store
-                    .iter()
-                    .flat_map(|store| store.accounts().values())
-                    .collect();
-                accounts.sort_by_key(|account| account.email());
-                let all = !accounts.is_empty() && selected.len() == accounts.len();
-
-                let list = accounts.into_iter().fold(
-                    column![].spacing(appearance::THEME_PADDING),
-                    |list, account| {
-                        let email = account.email().clone();
-                        let label = if account.sign_in_needed() {
-                            format!("{email} {}", t!("settings_sign_in_needed"))
-                        } else {
-                            email.clone()
-                        };
-                        list.push(
-                            checkbox(selected.contains(&email))
-                                .label(label)
-                                .on_toggle(move |_| Message::ToggleAccount(email.clone())),
-                        )
-                    },
-                );
-
-                body = body
-                    .push(
-                        text(t!("transfer_export_title")).size(appearance::THEME_FONT_SIZE + 2.0),
-                    )
-                    .push(text(t!("transfer_export_hint")).size(small))
-                    .push(container(scrollable(list).width(Fill)).max_height(130.0))
-                    .push(
-                        button(text(if all {
-                            t!("multi_install_clear")
-                        } else {
-                            t!("multi_install_all")
-                        }))
-                        .on_press(Message::SetAll(!all))
-                        .style(appearance::s_button),
-                    )
-                    .push(
-                        row![
-                            password_input(t!("transfer_password").to_string(), &prompt.password)
-                                .on_input(Message::PasswordEdited)
-                                .on_submit(Message::Confirm),
-                            password_input(
-                                t!("transfer_password_repeat").to_string(),
-                                &prompt.repeat
-                            )
-                            .on_input(Message::RepeatEdited)
-                            .on_submit(Message::Confirm),
-                        ]
-                        .spacing(appearance::THEME_PADDING),
-                    );
-                t!("transfer_export_start", count = selected.len())
-            }
-            Kind::Import { file } => {
-                let name = file
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                body = body
-                    .push(
-                        text(t!("transfer_import_title")).size(appearance::THEME_FONT_SIZE + 2.0),
-                    )
-                    .push(text(name))
-                    .push(text(t!("transfer_import_hint")).size(small))
-                    .push(
-                        password_input(t!("transfer_password").to_string(), &prompt.password)
-                            .on_input(Message::PasswordEdited)
-                            .on_submit(Message::Confirm),
-                    );
-                t!("transfer_import_start")
-            }
-        };
+        let mut body = column![
+            text(t!("transfer_export_title")).size(appearance::THEME_FONT_SIZE + 2.0),
+            text(t!("transfer_export_hint")).size(appearance::THEME_FONT_SIZE - 2.0),
+            container(scrollable(list).width(Fill)).max_height(160.0),
+            button(text(if all {
+                t!("multi_install_clear")
+            } else {
+                t!("multi_install_all")
+            }))
+            .on_press(Message::SetAll(!all))
+            .style(appearance::s_button),
+            checkbox(prompt.remove_after)
+                .label(t!("transfer_remove_after"))
+                .on_toggle(Message::ToggleRemoveAfter),
+        ]
+        .spacing(appearance::THEME_PADDING);
 
         if let Some(error) = &prompt.error {
             body = body.push(text(error).color(iced::Color::from_rgb(1.0, 0.3, 0.3)));
         }
 
-        let start = if prompt.busy {
-            t!("transfer_working")
-        } else {
-            start
-        };
         body = body.push(
             row![
                 container(text("")).width(Fill),
                 button(text(t!("cancel")))
                     .on_press_maybe((!prompt.busy).then_some(Message::Cancel))
                     .style(appearance::s_button),
-                button(text(start))
-                    .on_press_maybe((!prompt.busy).then_some(Message::Confirm))
-                    .style(appearance::p_button),
+                button(text(t!(
+                    "transfer_export_start",
+                    count = prompt.selected.len()
+                )))
+                .on_press_maybe((!prompt.busy).then_some(Message::Confirm))
+                .style(appearance::p_button),
             ]
             .spacing(appearance::THEME_PADDING)
             .align_y(Alignment::Center),

@@ -8,17 +8,13 @@
 //! can revoke the old one. All of it, with the account's device records, goes
 //! into one file.
 //!
-//! That file signs apps as the owner of every account in it, so it is never
-//! written in the clear: a password, stretched with scrypt, keys
-//! XChaCha20-Poly1305 over the whole payload.
+//! That file is plain JSON, by the owner's choice: whoever has it can sign as
+//! every account in it, the same as with `accounts.json` itself.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use plume_store::{AccountDevices, AccountStore, GsaAccount};
-use rand::RngCore;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
@@ -27,20 +23,9 @@ use crate::defaults;
 /// Extension of an exported file.
 pub const EXTENSION: &str = "impactor";
 
-/// The shortest password an export accepts.
-pub const PASSWORD_MIN_CHARS: usize = 8;
-
-const MAGIC: &[u8; 8] = b"PLUMEACC";
-const FORMAT: u8 = 1;
-/// scrypt cost, as a power of two: 32 MB of memory per guess.
-const SCRYPT_LOG_N: u8 = 15;
-/// The highest cost accepted from a file, so a damaged one cannot ask for all
-/// the memory there is.
-const SCRYPT_LOG_N_MAX: u8 = 18;
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 24;
-/// Magic, format, scrypt cost, salt, nonce. Everything after is ciphertext.
-const HEADER_LEN: usize = MAGIC.len() + 2 + SALT_LEN + NONCE_LEN;
+const FORMAT: u32 = 2;
+/// How the first version of the file began, when it took a password.
+const PASSWORD_FILE_MAGIC: &[u8] = b"PLUMEACC";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -49,8 +34,8 @@ pub enum Error {
     NotAnExport,
     /// Made by a build that knows something this one does not.
     Newer,
-    /// Wrong password, or the file was altered; the two look the same.
-    WrongPassword,
+    /// Made by the first version, which encrypted the file.
+    HasPassword,
     Io(String),
 }
 
@@ -60,7 +45,7 @@ impl std::fmt::Display for Error {
             Self::NoIdentity(email) => t!("transfer_no_identity", email = email),
             Self::NotAnExport => t!("transfer_not_an_export"),
             Self::Newer => t!("transfer_newer"),
-            Self::WrongPassword => t!("transfer_wrong_password"),
+            Self::HasPassword => t!("transfer_has_password"),
             Self::Io(error) => t!("transfer_io", error = error),
         };
         f.write_str(&message)
@@ -72,9 +57,10 @@ fn io_at(path: &Path) -> impl Fn(std::io::Error) -> Error + use<> {
     move |error| Error::Io(format!("{path}: {error}"))
 }
 
-/// Accounts on their way between computers, decrypted.
+/// Accounts on their way between computers.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Bundle {
+    format: u32,
     accounts: Vec<BundledAccount>,
     /// The `state.plist` files the accounts use, each once: accounts that
     /// share an identity go on sharing it.
@@ -112,6 +98,7 @@ impl Bundle {
     /// Gathers `emails` and everything they need from the data directory.
     pub fn collect(data: &Path, store: &AccountStore, emails: &[String]) -> Result<Self, Error> {
         let mut bundle = Bundle {
+            format: FORMAT,
             accounts: Vec::new(),
             identities: Vec::new(),
         };
@@ -223,72 +210,28 @@ impl Bundle {
         Ok(imported)
     }
 
-    /// Encrypts the bundle under `password`.
-    pub fn seal(&self, password: &str) -> Result<Vec<u8>, Error> {
-        self.seal_with_cost(password, SCRYPT_LOG_N)
+    /// The exported file.
+    pub fn to_file(&self) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(self).map_err(|error| Error::Io(error.to_string()))
     }
 
-    fn seal_with_cost(&self, password: &str, log_n: u8) -> Result<Vec<u8>, Error> {
-        let payload = serde_json::to_vec(self).map_err(|error| Error::Io(error.to_string()))?;
-
-        let mut random = [0u8; SALT_LEN + NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut random);
-
-        let mut file = Vec::with_capacity(HEADER_LEN + payload.len() + 16);
-        file.extend_from_slice(MAGIC);
-        file.extend_from_slice(&[FORMAT, log_n]);
-        file.extend_from_slice(&random);
-
-        let (salt, nonce) = random.split_at(SALT_LEN);
-        let sealed = cipher(password, salt, log_n)?
-            .encrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: &payload,
-                    aad: &file,
-                },
-            )
-            .map_err(|error| Error::Io(error.to_string()))?;
-        file.extend_from_slice(&sealed);
-        Ok(file)
-    }
-
-    /// Decrypts what [`seal`](Self::seal) produced.
-    pub fn open(file: &[u8], password: &str) -> Result<Self, Error> {
-        if file.len() < HEADER_LEN || !file.starts_with(MAGIC) {
-            return Err(Error::NotAnExport);
+    /// Reads what [`to_file`](Self::to_file) produced.
+    pub fn from_file(file: &[u8]) -> Result<Self, Error> {
+        #[derive(Deserialize)]
+        struct Format {
+            format: u32,
         }
-        let (header, sealed) = file.split_at(HEADER_LEN);
-        let (format, log_n) = (header[MAGIC.len()], header[MAGIC.len() + 1]);
+
+        if file.starts_with(PASSWORD_FILE_MAGIC) {
+            return Err(Error::HasPassword);
+        }
+        // The format on its own first: a newer file may not fit `Bundle`.
+        let Format { format } = serde_json::from_slice(file).map_err(|_| Error::NotAnExport)?;
         if format > FORMAT {
             return Err(Error::Newer);
         }
-        if log_n == 0 || log_n > SCRYPT_LOG_N_MAX {
-            return Err(Error::NotAnExport);
-        }
-        let (salt, nonce) = header[MAGIC.len() + 2..].split_at(SALT_LEN);
-
-        let payload = cipher(password, salt, log_n)?
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: sealed,
-                    aad: header,
-                },
-            )
-            .map_err(|_| Error::WrongPassword)?;
-
-        serde_json::from_slice(&payload).map_err(|_| Error::NotAnExport)
+        serde_json::from_slice(file).map_err(|_| Error::NotAnExport)
     }
-}
-
-fn cipher(password: &str, salt: &[u8], log_n: u8) -> Result<XChaCha20Poly1305, Error> {
-    let params =
-        scrypt::Params::new(log_n, 8, 1, 32).map_err(|error| Error::Io(error.to_string()))?;
-    let mut key = [0u8; 32];
-    scrypt::scrypt(password.as_bytes(), salt, &params, &mut key)
-        .map_err(|error| Error::Io(error.to_string()))?;
-    Ok(XChaCha20Poly1305::new(&key.into()))
 }
 
 /// Where a team's private key is kept. `None` for a team id that is empty or
@@ -422,9 +365,9 @@ mod tests {
         ]);
         let file = Bundle::collect(&old.0, &from, &wanted)
             .unwrap()
-            .seal_with_cost("password", 4)
+            .to_file()
             .unwrap();
-        let imported = Bundle::open(&file, "password")
+        let imported = Bundle::from_file(&file)
             .unwrap()
             .install(&new.0, &mut to)
             .unwrap();
@@ -482,31 +425,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_right_password_opens_an_untouched_file() {
+    fn only_a_file_this_build_understands_is_read() {
         let old = Computer::new();
         let mut from = AccountStore::default();
-        old.identity(Some("mac"), Some(0), "secret identity");
+        old.identity(Some("mac"), Some(0), "identity");
         add(&mut from, "a@x.com", "TEAM1", Some("mac"), Some(0));
-        let bundle = Bundle::collect(&old.0, &from, &emails(&["a@x.com"])).unwrap();
-        let file = bundle.seal_with_cost("password", 4).unwrap();
-
-        let readable = String::from_utf8_lossy(&file);
-        assert!(!readable.contains("a@x.com") && !readable.contains("secret"));
+        let mut bundle = Bundle::collect(&old.0, &from, &emails(&["a@x.com"])).unwrap();
         assert!(!format!("{bundle:?}").contains("token"));
 
-        let opened = Bundle::open(&file, "password").unwrap();
+        let opened = Bundle::from_file(&bundle.to_file().unwrap()).unwrap();
         assert_eq!(opened.accounts[0].account.email(), "a@x.com");
-        let refusal = |file: &[u8], password: &str| Bundle::open(file, password).unwrap_err();
-        assert_eq!(refusal(&file, "Password"), Error::WrongPassword);
 
-        let mut altered = file.clone();
-        *altered.last_mut().unwrap() ^= 1;
-        assert_eq!(refusal(&altered, "password"), Error::WrongPassword);
-
-        assert_eq!(refusal(b"PK\x03\x04", "password"), Error::NotAnExport);
-        let mut newer = file;
-        newer[MAGIC.len()] = FORMAT + 1;
-        assert_eq!(refusal(&newer, "password"), Error::Newer);
+        let refusal = |file: &[u8]| Bundle::from_file(file).unwrap_err();
+        assert_eq!(refusal(b"PK\x03\x04"), Error::NotAnExport);
+        assert_eq!(refusal(b"{\"accounts\":[]}"), Error::NotAnExport);
+        assert_eq!(refusal(b"PLUMEACC\x01\x0f..."), Error::HasPassword);
+        bundle.format = FORMAT + 1;
+        assert_eq!(refusal(&bundle.to_file().unwrap()), Error::Newer);
     }
 
     #[test]
@@ -528,17 +463,5 @@ mod tests {
         for team in ["", "..", "../../x", "a/b", "a\\b", "C:"] {
             assert!(key_path(data, team).is_none(), "{team}");
         }
-    }
-
-    #[test]
-    fn the_real_cost_round_trips() {
-        let bundle = Bundle {
-            accounts: Vec::new(),
-            identities: Vec::new(),
-        };
-        let started = std::time::Instant::now();
-        let file = bundle.seal("password").unwrap();
-        println!("sealed in {:?}", started.elapsed());
-        assert!(Bundle::open(&file, "password").is_ok());
     }
 }

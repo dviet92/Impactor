@@ -661,8 +661,7 @@ impl Impactor {
                         &self.current_screen,
                         ImpactorScreen::Settings(screen) if screen.tab() == settings::Tab::Accounts
                     );
-                    // Nor while a dialog covers the list: it has text boxes, and
-                    // one that lost focus leaves the key unclaimed.
+                    // Nor while the export dialog covers the list.
                     if Some(id) == self.main_window
                         && on_accounts_page
                         && self.transfer.is_none()

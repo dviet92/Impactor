@@ -20,10 +20,6 @@ rustls.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rand.workspace = true
-# Encrypting exported accounts; both are already in the tree through other crates
-scrypt = { version = "0.11", default-features = false }
-chacha20poly1305 = "0.10"
 tiny-skia = "0.11.4"
 plume_core = { path = "../../crates/plume_core", features = ["tweaks"] }
 plume_utils = { path = "../../crates/plume_utils" }

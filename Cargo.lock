@@ -5696,7 +5696,6 @@ name = "plumeimpactor"
 version = "2.6.0"
 dependencies = [
  "auto-launcher",
- "chacha20poly1305",
  "chrono",
  "current_locale",
  "env_logger",
@@ -5715,11 +5714,9 @@ dependencies = [
  "plume_gestalt",
  "plume_store",
  "plume_utils",
- "rand 0.8.6",
  "rfd",
  "rust-i18n",
  "rustls",
- "scrypt",
  "serde",
  "serde_json",
  "single-instance",
