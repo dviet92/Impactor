@@ -66,13 +66,12 @@ fn load_window_icon() -> window::Icon {
 ///
 /// `None` is the machine identity, kept directly in the data directory as it
 /// always has been, so accounts signed in before grouping existed keep
-/// working. `Some(n)` is `anisette/group-n/`: a separate fingerprint shared by
-/// up to the "max Apple IDs per identity" setting's worth of Apple IDs. A directory with no
-/// `state.plist` yet is provisioned by omnisette on first use, which is the
-/// slow, failure-prone step -- hence groups rather than one identity per
-/// account. Which one an account uses is recorded on the account itself
-/// ([`plume_store::GsaAccount::identity_group`]) and must not change after
-/// sign-in, because Apple binds the issued tokens to the fingerprint.
+/// working. `Some(n)` is `anisette/group-n/`, the identity some accounts from
+/// before the sign-in profiles shared. A directory with no `state.plist` yet
+/// is provisioned by omnisette on first use. Which one an account uses is
+/// recorded on the account itself ([`plume_store::GsaAccount::identity_group`])
+/// and must not change after sign-in, because Apple binds the issued tokens to
+/// the fingerprint.
 pub fn get_anisette_path(group: Option<u32>) -> PathBuf {
     match group {
         None => get_data_path(),
@@ -109,6 +108,31 @@ pub const MAC_ANISETTE_PROFILE: &str = "mac";
 /// so accounts signed in then go on signing with their identity.
 pub const WINDOWS_ANISETTE_PROFILE: &str = "windows";
 
+/// The identity number a new sign-in through `profile` uses: `from` (what the
+/// account store proposes, see
+/// [`plume_store::AccountStore::identity_for_new_sign_in`]) or the first one
+/// after it whose identity does not exist yet.
+///
+/// The store only knows numbers held by accounts. An identity can be on disk
+/// without one -- its account removed, or its sign-in failed after the
+/// identity was created -- and handing it out again would put a second Apple
+/// ID on a device Apple has already seen.
+pub fn unused_identity(profile: &str, from: u32) -> u32 {
+    let mut identity = from;
+    while anisette_identity_exists(profile, identity) {
+        identity += 1;
+    }
+    identity
+}
+
+fn anisette_identity_exists(profile: &str, identity: u32) -> bool {
+    get_data_path()
+        .join(format!("anisette-{profile}"))
+        .join(format!("group-{identity}"))
+        .join("state.plist")
+        .exists()
+}
+
 /// The anisette configuration an account signs through.
 pub fn anisette_config(account: &plume_store::GsaAccount) -> plume_core::AnisetteConfiguration {
     anisette_config_for(account.anisette_profile(), account.identity_group())
@@ -121,7 +145,7 @@ pub fn anisette_config(account: &plume_store::GsaAccount) -> plume_core::Anisett
 /// original files would cut off every account still signing with them. The
 /// original profile stays exactly where it always was ([`get_anisette_path`]);
 /// a named profile lives under `anisette-<profile>/`, as `machine/` for the
-/// ungrouped identity and `group-n/` for the shared ones.
+/// machine-wide identity and `group-n/` for numbered ones.
 pub fn anisette_config_for(
     profile: Option<&str>,
     group: Option<u32>,

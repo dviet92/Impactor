@@ -93,8 +93,6 @@ pub enum Message {
     TeamsLoaded(String, Vec<Team>),
     ToggleAutoStart(bool),
     ToggleAutoAccount(bool),
-    ToggleGroupIdentities(bool),
-    IdentityGroupSizeEdited(String),
     SelectTab(Tab),
     // Connection tab. Edits are kept as drafts on the screen and validated
     // live; the parent persists and applies them.
@@ -122,7 +120,6 @@ pub struct SettingsScreen {
     bulk_gap_draft: Option<String>,
     rate_limit_wait_draft: Option<String>,
     install_parallel_draft: Option<String>,
-    identity_group_size_draft: Option<String>,
 }
 
 impl SettingsScreen {
@@ -138,7 +135,6 @@ impl SettingsScreen {
             bulk_gap_draft: None,
             rate_limit_wait_draft: None,
             install_parallel_draft: None,
-            identity_group_size_draft: None,
         }
     }
 
@@ -216,10 +212,6 @@ impl SettingsScreen {
                 self.install_parallel_draft = Some(draft);
                 Task::none()
             }
-            Message::IdentityGroupSizeEdited(draft) => {
-                self.identity_group_size_draft = Some(draft);
-                Task::none()
-            }
             _ => Task::none(),
         }
     }
@@ -271,10 +263,6 @@ impl SettingsScreen {
             .selected_account()
             .and_then(|acc| accounts.iter().position(|(e, _)| *e == acc.email()));
 
-        // One reading of the clock for the whole list, so two rows can never
-        // disagree about which sign-ins are still inside the window.
-        let now = chrono::Utc::now();
-
         let mut content = column![].spacing(appearance::THEME_PADDING);
 
         // Bare checkboxes: what each one does is in the doc comments and the
@@ -284,42 +272,6 @@ impl SettingsScreen {
                 .label(t!("settings_auto_account"))
                 .on_toggle(Message::ToggleAutoAccount),
         );
-        content = content.push(
-            checkbox(store.group_identities())
-                .label(t!("settings_group_identities"))
-                .on_toggle(Message::ToggleGroupIdentities),
-        );
-
-        // Only worth a line on screen while grouping is on: with it off every
-        // sign-in uses the machine identity and the rate means nothing.
-        if store.group_identities() {
-            let size = self
-                .identity_group_size_draft
-                .clone()
-                .unwrap_or_else(|| store.identity_group_size().to_string());
-
-            content = content.push(
-                row![
-                    text(
-                        t!(
-                            "settings_identity_group_size",
-                            hours = plume_store::IDENTITY_GROUP_WINDOW_HOURS
-                        )
-                        .to_string()
-                    )
-                    .size(appearance::THEME_FONT_SIZE)
-                    .width(Fill),
-                    text_input("5", &size)
-                        .on_input(Message::IdentityGroupSizeEdited)
-                        .size(appearance::THEME_FONT_SIZE)
-                        .width(60.0),
-                    text(t!("settings_apple_ids").to_string()).size(appearance::THEME_FONT_SIZE),
-                ]
-                .spacing(appearance::THEME_PADDING)
-                .align_y(Alignment::Center),
-            );
-        }
-
         if !accounts.is_empty() {
             let account_list = accounts.iter().enumerate().fold(
                 column![].spacing(appearance::THEME_PADDING),
@@ -347,10 +299,8 @@ impl SettingsScreen {
 
                     // Counters, kept to a glance rather than a sentence. With
                     // auto-select on: devices still free of the three-device
-                    // cap. With grouping on: which shared identity signed this
-                    // account in (numbered from 1 for people, stored from 0)
-                    // and how many sign-ins that identity has spent in the
-                    // current window.
+                    // cap. Then which device identity signed this account in
+                    // (numbered from 1 for people, stored from 0).
                     let mut status = String::new();
                     if store.auto_select_account() {
                         status.push_str(&t!(
@@ -372,12 +322,7 @@ impl SettingsScreen {
                         if !status.is_empty() {
                             status.push(' ');
                         }
-                        status.push_str(&t!(
-                            "settings_identity_group",
-                            group = group + 1,
-                            used = store.identity_group_recent_sign_ins(group, now),
-                            max = store.identity_group_size()
-                        ));
+                        status.push_str(&t!("settings_identity_group", group = group + 1));
                     }
 
                     // The day this account last signed a device. The counters

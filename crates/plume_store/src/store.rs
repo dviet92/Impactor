@@ -16,30 +16,6 @@ pub const AUTO_ACCOUNT_WINDOW_DAYS: i64 = 7;
 /// auto-select stops handing it new ones.
 pub const AUTO_ACCOUNT_MAX_DEVICES: usize = 3;
 
-/// Default for how many sign-ins one device identity may take within
-/// [`IDENTITY_GROUP_WINDOW_HOURS`] when grouping is on.
-///
-/// Apple watches how many Apple IDs sign in from one device fingerprint in a
-/// short span; a machine-wide identity taking dozens of sign-ins in an hour is
-/// what gets them locked in bulk. The limit is a rate, not a lifetime total:
-/// once a sign-in is older than the window it no longer counts against the
-/// identity, and the identity takes new accounts again. Spreading sign-ins over
-/// a few identities keeps each under the rate without provisioning a fresh
-/// identity per account -- the provisioning round trip with the anisette
-/// server is the step that fails most.
-/// Configurable: see [`AccountStore::identity_group_size`].
-pub const DEFAULT_IDENTITY_GROUP_SIZE: u64 = 5;
-
-/// The range the setting is held to. One identity per Apple ID at the bottom
-/// (every sign-in provisions its own, slow but maximally spread out), and a
-/// ceiling that stops a typo like 500 from putting every account back on one
-/// identity.
-pub const MIN_IDENTITY_GROUP_SIZE: u64 = 1;
-pub const MAX_IDENTITY_GROUP_SIZE: u64 = 100;
-
-/// The window over which sign-ins count against an identity.
-pub const IDENTITY_GROUP_WINDOW_HOURS: i64 = 24;
-
 /// Default pause between sign-ins when adding accounts from a list.
 pub const DEFAULT_BULK_GAP_SECS: u64 = 45;
 
@@ -167,10 +143,6 @@ pub struct AccountStore {
     install_status: HashMap<String, DeviceInstallStatus>, // UDID -> last attempt result
     #[serde(default)]
     auto_select_account: bool, // prefer `device_accounts` over `selected_account` when installing
-    #[serde(default)]
-    group_identities: bool, // new sign-ins join a shared identity group instead of the machine one
-    #[serde(default)]
-    identity_group_size: Option<u64>, // sign-ins one identity may take per window; None = default
     #[serde(default)]
     locale: Option<String>, // None = system locale
     #[serde(default)]
@@ -481,101 +453,26 @@ impl AccountStore {
         self.save_sync()
     }
 
-    /// Whether new sign-ins are spread over shared device identities.
-    pub fn group_identities(&self) -> bool {
-        self.group_identities
-    }
-
-    pub fn set_group_identities_sync(&mut self, enabled: bool) -> Result<(), Error> {
-        self.group_identities = enabled;
-        self.save_sync()
-    }
-
-    /// How many sign-ins one identity may take inside the window.
-    ///
-    /// Unset -- a config written before the setting existed, or a fresh one --
-    /// means [`DEFAULT_IDENTITY_GROUP_SIZE`], so behaviour does not change
-    /// until it is set. Held to [`MIN_IDENTITY_GROUP_SIZE`]..=[`MAX_IDENTITY_GROUP_SIZE`]
-    /// on the way out as well as in, so a config file edited by hand can never
-    /// make the placement loop below spin or put every account on one identity. Smaller means sign-ins are spread over more identities, which
-    /// is gentler on Apple but pays the provisioning round trip more often --
-    /// that round trip is the step that fails most.
-    pub fn identity_group_size(&self) -> usize {
-        self.identity_group_size
-            .unwrap_or(DEFAULT_IDENTITY_GROUP_SIZE)
-            .clamp(MIN_IDENTITY_GROUP_SIZE, MAX_IDENTITY_GROUP_SIZE) as usize
-    }
-
-    pub fn set_identity_group_size_sync(&mut self, size: u64) -> Result<(), Error> {
-        self.identity_group_size =
-            Some(size.clamp(MIN_IDENTITY_GROUP_SIZE, MAX_IDENTITY_GROUP_SIZE));
-        self.save_sync()
-    }
-
-    /// The identity a sign-in for `email` should use, or `None` for the
-    /// machine-wide one.
+    /// The device identity a sign-in should use: a number no stored account
+    /// holds, so every sign-in -- a new account, or one signing in again --
+    /// gets an identity of its own.
     ///
     /// Decided before the sign-in, because the tokens it produces are bound to
-    /// whichever identity made the request.
+    /// whichever identity made the request; the number is then written onto
+    /// the account ([`GsaAccount::identity_group`]) and never changes. This
+    /// replaces sharing one identity among several Apple IDs (the "group Apple
+    /// IDs into shared device identities" setting, removed 25/11/2026).
+    /// Accounts signed in under a shared identity before keep it.
     ///
-    /// An account that already holds a group keeps it, always: signing in
-    /// again is the same Apple ID on the same "device", which is what looks
-    /// normal to Apple. Only an account with no group is placed -- one never
-    /// seen before, one removed and added back, or one stored before grouping
-    /// existed. It goes to the lowest group with room, where "room" is a rate:
-    /// a group is full while [`AccountStore::identity_group_size`] accounts
-    /// signed in under
-    /// it within the last [`IDENTITY_GROUP_WINDOW_HOURS`]. Older sign-ins do
-    /// not count, so a group that was full yesterday takes accounts again
-    /// today, and a new identity is only provisioned when every existing one
-    /// is at the rate. With grouping off every sign-in uses the machine
-    /// identity, including a re-add of an account that had a group.
-    pub fn identity_group_for_sign_in(&self, email: &str) -> Option<u32> {
-        self.identity_group_for_sign_in_at(email, Utc::now())
-    }
-
-    /// Same, with an explicit "now" so the window can be tested.
-    pub fn identity_group_for_sign_in_at(&self, email: &str, now: DateTime<Utc>) -> Option<u32> {
-        if !self.group_identities {
-            return None;
-        }
-
-        if let Some(current) = self
-            .accounts
-            .iter()
-            .find(|(stored, _)| stored.eq_ignore_ascii_case(email))
-            .and_then(|(_, account)| account.identity_group())
-        {
-            return Some(current);
-        }
-
-        let size = self.identity_group_size();
-        let mut group = 0;
-        while self.identity_group_recent_sign_ins(group, now) >= size {
-            group += 1;
-        }
-        Some(group)
-    }
-
-    /// The accounts signed in under identity group `group`, whenever that was.
-    pub fn identity_group_members(&self, group: u32) -> impl Iterator<Item = &GsaAccount> {
+    /// Only accounts are looked at; the caller still skips a number whose
+    /// identity already exists on disk, left by an account since removed or a
+    /// sign-in that failed.
+    pub fn identity_for_new_sign_in(&self) -> u32 {
         self.accounts
             .values()
-            .filter(move |account| account.identity_group() == Some(group))
-    }
-
-    /// How many sign-ins group `group` took inside the window ending at `now`.
-    ///
-    /// An account's `added_at` is stamped by every successful sign-in (a
-    /// re-add re-stamps it), so it is the time of its last sign-in under its
-    /// identity. Accounts from before dates were tracked have none and do not
-    /// count -- they were signed in long before any window that matters now.
-    pub fn identity_group_recent_sign_ins(&self, group: u32, now: DateTime<Utc>) -> usize {
-        let cutoff = now - Duration::hours(IDENTITY_GROUP_WINDOW_HOURS);
-
-        self.identity_group_members(group)
-            .filter(|account| account.added_at().is_some_and(|at| at > cutoff))
-            .count()
+            .filter_map(GsaAccount::identity_group)
+            .max()
+            .map_or(0, |highest| highest + 1)
     }
 
     /// Email of the account that last installed successfully onto `udid`.
@@ -1342,9 +1239,6 @@ fn shorten_install_error(message: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The rate the tests below assume, which is the shipped default.
-    const IDENTITY_GROUP_SIZE: usize = DEFAULT_IDENTITY_GROUP_SIZE as usize;
-
     fn account(email: &str) -> GsaAccount {
         GsaAccount::new(
             email.to_string(),
@@ -1948,175 +1842,52 @@ mod tests {
         account
     }
 
-    /// Adds `email` the way a real sign-in does: takes the group the store
-    /// proposes at `now` and stores the account stamped with it.
-    fn sign_in(store: &mut AccountStore, email: &str, now: DateTime<Utc>) -> Option<u32> {
-        let group = store.identity_group_for_sign_in_at(email, now);
-        let mut account = account_in_group(email, group);
-        account.set_added_at(Some(now));
-        store.insert_account(account);
-        group
+    /// Adds `email` the way a real sign-in does: takes the identity the store
+    /// proposes and stores the account stamped with it.
+    fn sign_in(store: &mut AccountStore, email: &str) -> u32 {
+        let identity = store.identity_for_new_sign_in();
+        store.insert_account(account_in_group(email, Some(identity)));
+        identity
     }
 
     #[test]
-    fn grouping_off_means_the_machine_identity_for_everyone() {
+    fn every_sign_in_gets_an_identity_of_its_own() {
         let mut store = AccountStore::default();
-        store
-            .accounts
-            .insert("grouped@x.com".into(), account_in_group("grouped@x.com", Some(2)));
-
-        assert_eq!(store.identity_group_for_sign_in("new@x.com"), None);
-        // Even an account that once had a group: with grouping off it is
-        // re-signed under the machine identity.
-        assert_eq!(store.identity_group_for_sign_in("grouped@x.com"), None);
-    }
-
-    #[test]
-    fn groups_fill_in_order_five_at_a_time() {
-        let now = Utc::now();
-        let mut store = AccountStore::default();
-        store.group_identities = true;
-
-        for i in 0..(IDENTITY_GROUP_SIZE * 2 + 1) {
-            let group = sign_in(&mut store, &format!("a{i}@x.com"), now);
-            assert_eq!(group, Some((i / IDENTITY_GROUP_SIZE) as u32), "account {i}");
+        for i in 0..12u32 {
+            assert_eq!(sign_in(&mut store, &format!("a{i}@x.com")), i);
         }
-
-        assert_eq!(store.identity_group_recent_sign_ins(0, now), IDENTITY_GROUP_SIZE);
-        assert_eq!(store.identity_group_recent_sign_ins(1, now), IDENTITY_GROUP_SIZE);
-        assert_eq!(store.identity_group_recent_sign_ins(2, now), 1);
     }
 
     #[test]
-    fn the_rate_per_identity_follows_the_setting() {
-        let now = Utc::now();
+    fn signing_in_again_moves_to_a_new_identity() {
         let mut store = AccountStore::default();
-        store.group_identities = true;
+        sign_in(&mut store, "a@x.com");
+        sign_in(&mut store, "b@x.com");
 
-        // Unset is the shipped default, so an old config behaves as before.
-        assert_eq!(store.identity_group_size(), IDENTITY_GROUP_SIZE);
+        // The same Apple ID (any case) signing in again: a new identity, and
+        // still one entry for it.
+        assert_eq!(sign_in(&mut store, "A@X.com"), 2);
+        assert_eq!(store.accounts.len(), 2);
+        assert_eq!(store.get_account("A@X.com").unwrap().identity_group(), Some(2));
+    }
 
-        store.set_identity_group_size_sync(2).unwrap();
-        assert_eq!(store.identity_group_size(), 2);
-
+    #[test]
+    fn identities_shared_before_are_never_handed_out_again() {
+        // Accounts from the shared-identity days: several on group 3, some on
+        // the machine identity. A new sign-in must not join any of them.
+        let mut store = AccountStore::default();
         for i in 0..5 {
-            let group = sign_in(&mut store, &format!("a{i}@x.com"), now);
-            assert_eq!(group, Some((i / 2) as u32), "account {i}");
+            let email = format!("shared{i}@x.com");
+            store.accounts.insert(email.clone(), account_in_group(&email, Some(3)));
         }
-
-        // Out-of-range values are pulled back into range rather than refused.
-        store
-            .set_identity_group_size_sync(MAX_IDENTITY_GROUP_SIZE + 1_000)
-            .unwrap();
-        assert_eq!(store.identity_group_size(), MAX_IDENTITY_GROUP_SIZE as usize);
-
-        store.set_identity_group_size_sync(0).unwrap();
-        assert_eq!(store.identity_group_size(), MIN_IDENTITY_GROUP_SIZE as usize);
-
-        // One per identity: the next new account gets an identity of its own,
-        // after the three the accounts above are already sitting on.
-        assert_eq!(store.identity_group_for_sign_in_at("fresh@x.com", now), Some(3));
-    }
-
-    #[test]
-    fn a_group_takes_new_accounts_again_once_its_sign_ins_are_a_day_old() {
-        let now = Utc::now();
-        let mut store = AccountStore::default();
-        store.group_identities = true;
-
-        // Five sign-ins on group 0, 25 hours ago.
-        let yesterday = now - Duration::hours(IDENTITY_GROUP_WINDOW_HOURS + 1);
-        for i in 0..IDENTITY_GROUP_SIZE {
-            sign_in(&mut store, &format!("old{i}@x.com"), yesterday);
-        }
-        assert_eq!(store.identity_group_members(0).count(), IDENTITY_GROUP_SIZE);
-
-        // Back then it was full: a sixth account would have opened group 1.
-        assert_eq!(
-            store.identity_group_for_sign_in_at("late@x.com", yesterday),
-            Some(1)
-        );
-
-        // Today those sign-ins are outside the window, so group 0 is free
-        // again -- the limit is a rate, not a lifetime count -- and it holds
-        // ten accounts in total without ever exceeding five per day.
-        assert_eq!(store.identity_group_recent_sign_ins(0, now), 0);
-        for i in 0..IDENTITY_GROUP_SIZE {
-            assert_eq!(sign_in(&mut store, &format!("new{i}@x.com"), now), Some(0));
-        }
-        assert_eq!(store.identity_group_members(0).count(), 2 * IDENTITY_GROUP_SIZE);
-        assert_eq!(sign_in(&mut store, "sixth@x.com", now), Some(1));
-    }
-
-    #[test]
-    fn a_sign_in_just_inside_the_window_still_counts() {
-        let now = Utc::now();
-        let mut store = AccountStore::default();
-        store.group_identities = true;
-
-        let almost_a_day = now - Duration::hours(IDENTITY_GROUP_WINDOW_HOURS) + Duration::minutes(1);
-        for i in 0..IDENTITY_GROUP_SIZE {
-            sign_in(&mut store, &format!("a{i}@x.com"), almost_a_day);
-        }
-
-        assert_eq!(store.identity_group_for_sign_in_at("next@x.com", now), Some(1));
-    }
-
-    #[test]
-    fn a_re_added_account_keeps_its_group_even_when_the_group_is_at_the_rate() {
-        let now = Utc::now();
-        let mut store = AccountStore::default();
-        store.group_identities = true;
-        for i in 0..IDENTITY_GROUP_SIZE {
-            sign_in(&mut store, &format!("a{i}@x.com"), now);
-        }
-        sign_in(&mut store, "b@x.com", now);
-        assert_eq!(store.get_account("b@x.com").unwrap().identity_group(), Some(1));
-
-        // Group 0 is at five for today, yet a0 signing in again stays on it:
-        // same Apple ID, same "device". Case of the address does not matter.
-        assert_eq!(store.identity_group_for_sign_in_at("a0@x.com", now), Some(0));
-        assert_eq!(store.identity_group_for_sign_in_at("A0@X.COM", now), Some(0));
-        assert_eq!(sign_in(&mut store, "a0@x.com", now), Some(0));
-        assert_eq!(store.identity_group_members(0).count(), IDENTITY_GROUP_SIZE);
-    }
-
-    #[test]
-    fn removing_an_account_and_adding_it_back_places_it_afresh() {
-        let now = Utc::now();
-        let mut store = AccountStore::default();
-        store.group_identities = true;
-        for i in 0..IDENTITY_GROUP_SIZE {
-            sign_in(&mut store, &format!("a{i}@x.com"), now);
-        }
-        assert_eq!(store.get_account("a0@x.com").unwrap().identity_group(), Some(0));
-
-        store.forget_account("a0@x.com");
-
-        // Its seat in group 0 is gone with it, but so is its claim on the
-        // group: the other four sign-ins today leave one seat, which it takes
-        // as a newcomer would. Had group 0 still been at five, it would have
-        // gone to group 1 rather than back to its old identity.
-        assert_eq!(store.identity_group_recent_sign_ins(0, now), IDENTITY_GROUP_SIZE - 1);
-        assert_eq!(sign_in(&mut store, "a0@x.com", now), Some(0));
-
-        store.forget_account("a1@x.com");
-        sign_in(&mut store, "filler@x.com", now);
-        assert_eq!(store.identity_group_recent_sign_ins(0, now), IDENTITY_GROUP_SIZE);
-        assert_eq!(sign_in(&mut store, "a1@x.com", now), Some(1));
-    }
-
-    #[test]
-    fn accounts_from_before_grouping_are_placed_when_re_added() {
-        let now = Utc::now();
-        let mut store = AccountStore::default();
-        store.group_identities = true;
         store
             .accounts
-            .insert("legacy@x.com".into(), account("legacy@x.com"));
-        assert_eq!(store.get_account("legacy@x.com").unwrap().identity_group(), None);
+            .insert("machine@x.com".into(), account_in_group("machine@x.com", None));
 
-        assert_eq!(sign_in(&mut store, "legacy@x.com", now), Some(0));
+        assert_eq!(sign_in(&mut store, "new@x.com"), 4);
+        // The ones that were sharing keep what they signed in with.
+        assert_eq!(store.get_account("shared0@x.com").unwrap().identity_group(), Some(3));
+        assert_eq!(store.get_account("machine@x.com").unwrap().identity_group(), None);
     }
 
     #[test]
@@ -2276,19 +2047,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn undated_members_do_not_count_against_the_rate() {
-        let now = Utc::now();
-        let mut store = AccountStore::default();
-        store.group_identities = true;
-        for i in 0..IDENTITY_GROUP_SIZE {
-            let email = format!("undated{i}@x.com");
-            let mut account = account_in_group(&email, Some(0));
-            account.set_added_at(None);
-            store.accounts.insert(email, account);
-        }
-
-        assert_eq!(store.identity_group_recent_sign_ins(0, now), 0);
-        assert_eq!(sign_in(&mut store, "new@x.com", now), Some(0));
-    }
 }

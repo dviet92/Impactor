@@ -946,16 +946,6 @@ impl Impactor {
                             }
                             Task::none()
                         }
-                        settings::Message::ToggleGroupIdentities(enabled) => {
-                            if let Some(store) = &mut self.account_store {
-                                if let Err(err) = store.set_group_identities_sync(enabled) {
-                                    log::error!(
-                                        "Failed to persist identity grouping setting: {err}"
-                                    );
-                                }
-                            }
-                            Task::none()
-                        }
                         settings::Message::RemoveSelected => {
                             if let Some(store) = &mut self.account_store {
                                 if let Some(email) =
@@ -1045,19 +1035,6 @@ impl Impactor {
                                     network.bulk_gap_secs = seconds;
                                     if let Err(err) = store.set_network_sync(network) {
                                         log::error!("Failed to persist bulk gap: {err}");
-                                    }
-                                }
-                            }
-                            screen.update(msg).map(Message::SettingsScreen)
-                        }
-                        settings::Message::IdentityGroupSizeEdited(ref text) => {
-                            // Saved on every valid keystroke, like the other
-                            // number boxes; an emptied box just stays empty
-                            // until something parseable is typed.
-                            if let Ok(size) = text.trim().parse::<u64>() {
-                                if let Some(store) = &mut self.account_store {
-                                    if let Err(err) = store.set_identity_group_size_sync(size) {
-                                        log::error!("Failed to persist identity group size: {err}");
                                     }
                                 }
                             }

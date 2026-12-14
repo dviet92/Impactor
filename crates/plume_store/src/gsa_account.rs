@@ -15,13 +15,15 @@ pub struct GsaAccount {
     /// account that does carry a date, so "unknown" sorts as oldest.
     #[serde(default)]
     added_at: Option<DateTime<Utc>>,
-    /// Which shared device identity this account signed in with.
+    /// Which device identity this account signed in with.
     ///
-    /// `Some(n)` means the anisette state under `anisette/group-n/`; `None`
-    /// means the machine-wide identity. Fixed at sign-in, because the tokens
-    /// Apple issued are bound to the identity that asked for them: signing or
-    /// refreshing with a different one gets them rejected. Changing the
-    /// grouping setting therefore only affects later sign-ins.
+    /// `Some(n)` means the anisette state in the profile's `group-n/`
+    /// directory; `None` means the machine-wide identity. Every sign-in now
+    /// gets a number of its own (`AccountStore::identity_for_new_sign_in`);
+    /// accounts from when several Apple IDs shared a number keep theirs.
+    /// Fixed at sign-in, because the tokens Apple issued are bound to the
+    /// identity that asked for them: signing or refreshing with a different
+    /// one gets them rejected.
     #[serde(default)]
     identity_group: Option<u32>,
     /// When this account last signed a device.

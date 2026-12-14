@@ -417,19 +417,20 @@ impl LoginWindow {
         container(content).padding(20).into()
     }
 
-    /// Asks the stored settings which identity a sign-in for `email` should
-    /// use. A store that cannot be read falls back to the machine identity,
-    /// which is what every account used before grouping existed.
-    fn identity_group_for(rt: &tokio::runtime::Runtime, email: &str) -> Option<u32> {
+    /// The device identity a sign-in through `profile` uses: one of its own,
+    /// held by no stored account and not yet on disk. A store that cannot be
+    /// read only loses the first half of that check.
+    fn identity_for_sign_in(rt: &tokio::runtime::Runtime, profile: &str) -> u32 {
         let path = crate::defaults::get_data_path().join("accounts.json");
 
-        match rt.block_on(AccountStore::load(&Some(path))) {
-            Ok(store) => store.identity_group_for_sign_in(email),
+        let from = match rt.block_on(AccountStore::load(&Some(path))) {
+            Ok(store) => store.identity_for_new_sign_in(),
             Err(err) => {
-                log::warn!("[login] could not read account store ({err}); using machine identity");
-                None
+                log::warn!("[login] could not read account store ({err}); picking an identity from disk alone");
+                0
             }
-        }
+        };
+        crate::defaults::unused_identity(profile, from)
     }
 
     /// Pulls a readable message out of whatever a panic carried.
@@ -460,25 +461,24 @@ impl LoginWindow {
                         .build()
                         .unwrap();
 
-                    // Which device identity to sign in under. Decided here,
-                    // before the request, and written onto the account after:
-                    // Apple binds the tokens to the fingerprint that asked, so
-                    // signing later with a different one gets them rejected.
-                    let identity_group = Self::identity_group_for(&rt, &email_clone);
-                    log::info!(
-                        "[login] identity for {}: {}",
-                        redact_email(&email_clone),
-                        match identity_group {
-                            Some(group) => format!("group {group}"),
-                            None => "machine".to_string(),
-                        }
-                    );
-
-                    // Every sign-in, new or repeated, goes through the Windows
-                    // anisette profile: the original source has been refused by
-                    // Apple since 12/10/2026 (-80045). The account is tagged
-                    // with it below so later signing uses the same identity.
+                    // Every sign-in, new or repeated, goes through the current
+                    // sign-in anisette profile (see SIGN_IN_ANISETTE_PROFILE).
+                    // The account is tagged with it below so later signing
+                    // uses the same identity.
                     let anisette_profile = crate::defaults::SIGN_IN_ANISETTE_PROFILE;
+
+                    // Which device identity to sign in under: a fresh one for
+                    // every sign-in. Decided here, before the request, and
+                    // written onto the account after: Apple binds the tokens
+                    // to the fingerprint that asked, so signing later with a
+                    // different one gets them rejected.
+                    let identity = Self::identity_for_sign_in(&rt, anisette_profile);
+                    log::info!(
+                        "[login] identity for {}: {anisette_profile} group {identity}",
+                        redact_email(&email_clone)
+                    );
+                    let identity_group = Some(identity);
+
                     let anisette_config = crate::defaults::anisette_config_for(
                         Some(anisette_profile),
                         identity_group,
