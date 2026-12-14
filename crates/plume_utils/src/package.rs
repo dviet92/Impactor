@@ -447,6 +447,22 @@ impl Package {
     /// Names the stage holds that belong to us, not to the package.
     const STAGE_ONLY_FILES: [&'static str; 2] = ["stage.ipa", "resigned.ipa"];
 
+    /// `path` relative to `prefix`, as a zip entry name: always `/` between
+    /// components.
+    ///
+    /// The path's own string uses `\` on Windows, and an archive written with
+    /// it held `Payload\App.app\Info.plist` -- a name no zip reader or iOS
+    /// treats as a path. Exported packages then failed to open here again
+    /// ("Info.plist not found") and could not be installed.
+    fn zip_entry_name(path: &Path, prefix: &Path) -> Option<String> {
+        let relative = path.strip_prefix(prefix).ok()?;
+        let parts: Vec<String> = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+
     fn archive_package_bundle(self) -> Result<PathBuf, Error> {
         let zip_file_path = self.stage_dir.join("resigned.ipa");
         let file = fs::File::create(&zip_file_path)?;
@@ -462,11 +478,8 @@ impl Package {
             for entry in fs::read_dir(path)? {
                 let entry = entry?;
                 let entry_path = entry.path();
-                let name = entry_path
-                    .strip_prefix(prefix)
-                    .map_err(|_| Error::PackageInfoPlistMissing)?
-                    .to_string_lossy()
-                    .to_string();
+                let name = Package::zip_entry_name(&entry_path, prefix)
+                    .ok_or(Error::PackageInfoPlistMissing)?;
 
                 // Our own copies of the archive live beside the extracted files;
                 // packing them would nest the package inside itself.
@@ -580,5 +593,50 @@ impl Package {
 
         let new_settings = SignerOptions::new_for_app(app);
         *settings = new_settings;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exported_package_opens_again() {
+        let stage_dir = env::temp_dir().join(format!("plume_test_export_{}", Uuid::new_v4()));
+        let app_dir = stage_dir.join("Payload").join("Test.app");
+        fs::create_dir_all(app_dir.join("Frameworks")).unwrap();
+
+        let mut info = Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), "com.example.test".into());
+        info.insert("CFBundleExecutable".into(), "Test".into());
+        plist::to_file_xml(app_dir.join("Info.plist"), &info).unwrap();
+        fs::write(app_dir.join("Test"), b"binary").unwrap();
+        fs::write(app_dir.join("Frameworks").join("lib.dylib"), b"lib").unwrap();
+
+        let package = Package {
+            package_file: stage_dir.join("stage.ipa"),
+            stage_dir: stage_dir.clone(),
+            info_plist_dictionary: info,
+            archive_entries: Vec::new(),
+            app_icon_data: None,
+        };
+        let exported = package.archive_package_bundle().unwrap();
+
+        let mut archive = ZipArchive::new(fs::File::open(&exported).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.iter().all(|name| !name.contains('\\')), "{names:?}");
+        assert!(names.contains(&"Payload/Test.app/Frameworks/lib.dylib".to_string()));
+
+        // What dropping the exported file back on the window does.
+        let reopened = Package::new(exported).unwrap();
+        assert_eq!(
+            reopened.get_bundle_identifier().as_deref(),
+            Some("com.example.test")
+        );
+
+        reopened.remove_package_stage();
+        fs::remove_dir_all(&stage_dir).ok();
     }
 }
