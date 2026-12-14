@@ -16,6 +16,7 @@ mod relaunch;
 mod screen;
 mod startup;
 mod subscriptions;
+mod transfer;
 mod tray;
 
 pub const APP_NAME: &str = "Impactor";

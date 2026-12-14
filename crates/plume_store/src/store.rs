@@ -129,6 +129,17 @@ impl DeviceAccountEntry {
     }
 }
 
+/// What the store knows about one account's devices, in a form that can be
+/// carried to another computer along with the account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountDevices {
+    /// UDID -> when, for the installs counted against the 7-day window. A
+    /// manual full mark is stored as these, so it travels too.
+    installs: HashMap<String, DateTime<Utc>>,
+    /// UDID -> when, for the pairings that outlive the window.
+    homes: HashMap<String, DateTime<Utc>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct AccountStore {
     selected_account: Option<String>,      // Email
@@ -450,6 +461,68 @@ impl AccountStore {
 
     pub fn set_auto_select_account_sync(&mut self, enabled: bool) -> Result<(), Error> {
         self.auto_select_account = enabled;
+        self.save_sync()
+    }
+
+    /// The device records of `email`, to carry along with it.
+    pub fn devices_of(&self, email: &str) -> AccountDevices {
+        AccountDevices {
+            installs: self
+                .device_accounts
+                .iter()
+                .filter(|(_, entry)| entry.email() == email)
+                .filter_map(|(udid, entry)| Some((udid.clone(), entry.installed_at()?)))
+                .collect(),
+            homes: self
+                .device_homes
+                .iter()
+                .filter(|(_, home)| home.email == email)
+                .map(|(udid, home)| (udid.clone(), home.installed_at))
+                .collect(),
+        }
+    }
+
+    /// Whether an account brought from another computer may take the place of
+    /// what is stored for `email`: nothing, or a session Apple has refused. A
+    /// working account is never overwritten by what may be an older copy.
+    pub fn can_import(&self, email: &str) -> bool {
+        self.stored_email(email)
+            .and_then(|stored| self.accounts.get(&stored))
+            .is_none_or(GsaAccount::sign_in_needed)
+    }
+
+    /// Stores an account brought from another computer with its device
+    /// records. A device already recorded here keeps whichever is newer.
+    pub fn import_account_sync(
+        &mut self,
+        account: GsaAccount,
+        devices: AccountDevices,
+    ) -> Result<(), Error> {
+        let email = self.insert_account(account);
+
+        for (udid, installed_at) in devices.installs {
+            let newer_here = self
+                .device_accounts
+                .get(&udid)
+                .and_then(DeviceAccountEntry::installed_at)
+                .is_some_and(|here| here >= installed_at);
+            if !newer_here {
+                self.device_accounts.insert(
+                    udid,
+                    DeviceAccountEntry::Dated(DeviceInstall {
+                        email: email.clone(),
+                        installed_at,
+                    }),
+                );
+            }
+        }
+        for (udid, installed_at) in devices.homes {
+            self.remember_home(&udid, &email, installed_at);
+        }
+
+        if self.selected_account().is_none() {
+            self.selected_account = Some(email);
+        }
         self.save_sync()
     }
 
@@ -1655,6 +1728,37 @@ mod tests {
             store.remaining_device_slots("a@x.com"),
             AUTO_ACCOUNT_MAX_DEVICES - 1
         );
+    }
+
+    #[test]
+    fn an_imported_account_brings_its_devices_but_not_over_newer_ones() {
+        let now = Utc::now();
+        let earlier = now - Duration::days(2);
+        let mut from = store_with(&["a@x.com", "stays@x.com"]);
+        from.record_device_account_at_sync("d0", "a@x.com", earlier).unwrap();
+        from.record_device_account_at_sync("d1", "a@x.com", earlier).unwrap();
+        from.record_device_account_at_sync("other", "stays@x.com", earlier).unwrap();
+
+        // "d1" has since been signed here, by another account.
+        let mut to = store_with(&["b@x.com"]);
+        to.record_device_account_at_sync("d1", "b@x.com", now).unwrap();
+
+        assert!(to.can_import("a@x.com"));
+        let account = from.get_account("a@x.com").unwrap().clone();
+        to.import_account_sync(account, from.devices_of("a@x.com")).unwrap();
+
+        assert_eq!(to.device_account_email("d0"), Some("a@x.com"));
+        assert_eq!(to.home_account_for_device("d0"), Some("a@x.com"));
+        assert_eq!(to.device_account_email("d1"), Some("b@x.com"));
+        assert_eq!(to.home_account_for_device("d1"), Some("b@x.com"));
+        assert_eq!(to.device_account_email("other"), None);
+        assert_eq!(to.last_install_at("a@x.com"), Some(earlier));
+
+        // Working here now, so a second copy is turned away -- until Apple
+        // refuses the session, when a working copy is exactly what helps.
+        assert!(!to.can_import("A@X.com"));
+        to.mark_sign_in_needed_sync("a@x.com").unwrap();
+        assert!(to.can_import("A@X.com"));
     }
 
     #[test]

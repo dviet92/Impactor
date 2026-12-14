@@ -2,6 +2,7 @@ pub(crate) mod general;
 mod package;
 mod progress;
 pub(crate) mod settings;
+mod transfer;
 mod utilties;
 mod windows;
 
@@ -102,6 +103,9 @@ pub enum Message {
     BulkAddCancel,
     BulkAddNext,
     BulkAddOpen(BulkCredential, usize, usize),
+
+    // Accounts to and from another computer
+    Transfer(transfer::Message),
 }
 
 /// Fallback pause between sign-ins during a bulk run, when the store has none.
@@ -322,6 +326,7 @@ pub struct Impactor {
     bulk_add: Option<BulkAddPrompt>,
     bulk_queue: Option<BulkAddQueue>,
     bulk_waiting: bool,
+    transfer: Option<transfer::Prompt>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -377,6 +382,7 @@ impl Impactor {
                 bulk_add: None,
                 bulk_queue: None,
                 bulk_waiting: false,
+                transfer: None,
             },
             open_task,
         )
@@ -655,7 +661,12 @@ impl Impactor {
                         &self.current_screen,
                         ImpactorScreen::Settings(screen) if screen.tab() == settings::Tab::Accounts
                     );
-                    if Some(id) == self.main_window && on_accounts_page {
+                    // Nor while a dialog covers the list: it has text boxes, and
+                    // one that lost focus leaves the key unclaimed.
+                    if Some(id) == self.main_window
+                        && on_accounts_page
+                        && self.transfer.is_none()
+                    {
                         Task::done(Message::SettingsScreen(settings::Message::RemoveSelected))
                     } else {
                         Task::none()
@@ -938,6 +949,12 @@ impl Impactor {
                             screen.update(msg).map(Message::SettingsScreen)
                         }
                         settings::Message::ShowBulkAdd => Task::done(Message::BulkAddShow),
+                        settings::Message::ExportAccounts => {
+                            Task::done(Message::Transfer(transfer::Message::ShowExport))
+                        }
+                        settings::Message::ImportAccounts => {
+                            Task::done(Message::Transfer(transfer::Message::ShowImport))
+                        }
                         settings::Message::ToggleAutoAccount(enabled) => {
                             if let Some(store) = &mut self.account_store {
                                 if let Err(err) = store.set_auto_select_account_sync(enabled) {
@@ -1321,6 +1338,7 @@ impl Impactor {
                 self.multi_install = None;
                 Task::none()
             }
+            Message::Transfer(msg) => self.update_transfer(msg).map(Message::Transfer),
             Message::BulkAddShow => {
                 self.bulk_add = Some(BulkAddPrompt::default());
                 Task::none()
@@ -1611,6 +1629,8 @@ impl Impactor {
             stack![base, self.view_bulk_waiting()].into()
         } else if self.bulk_add.is_some() {
             stack![base, self.view_bulk_add_prompt()].into()
+        } else if self.transfer.is_some() {
+            stack![base, self.view_transfer_prompt().map(Message::Transfer)].into()
         } else {
             base
         }

@@ -96,6 +96,8 @@ pub enum Tab {
 pub enum Message {
     ShowLogin,
     ShowBulkAdd,
+    ExportAccounts,
+    ImportAccounts,
     SelectAccount(usize),
     RemoveAccount(usize),
     /// Mark the selected account as full for the week, or take the mark off.
@@ -440,6 +442,7 @@ impl SettingsScreen {
             .is_some_and(|account| store.account_is_marked_full(account.email()));
 
         content = content.push(self.view_account_buttons(selected_index, selected_marked));
+        content = content.push(self.view_transfer_buttons(!accounts.is_empty()));
 
         content.into()
     }
@@ -573,6 +576,31 @@ impl SettingsScreen {
             .label(t!("settings_launch_on_startup"))
             .on_toggle(Message::ToggleAutoStart)
             .into()
+    }
+
+    /// Carrying accounts to and from another computer; see [`crate::transfer`].
+    fn view_transfer_buttons(&self, has_accounts: bool) -> Element<'_, Message> {
+        let action = |icon: &'static str, label: String, message: Option<Message>| {
+            button(appearance::icon_text(icon, label.into(), None))
+                .on_press_maybe(message)
+                .style(appearance::s_button)
+                .width(Fill)
+        };
+
+        row![
+            action(
+                appearance::SHARE,
+                t!("settings_export_accounts").to_string(),
+                has_accounts.then_some(Message::ExportAccounts)
+            ),
+            action(
+                appearance::DOWNLOAD,
+                t!("settings_import_accounts").to_string(),
+                Some(Message::ImportAccounts)
+            ),
+        ]
+        .spacing(appearance::THEME_PADDING)
+        .into()
     }
 
     /// The account actions on one row. Everything that needs an account stays

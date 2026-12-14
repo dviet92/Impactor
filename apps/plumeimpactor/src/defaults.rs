@@ -57,6 +57,22 @@ fn load_window_icon() -> window::Icon {
     window::icon::from_rgba(image.into_raw(), width, height).unwrap()
 }
 
+/// Where the identity of an account with this profile and number is kept under
+/// the data directory `data`. The only place that knows the layout: signing,
+/// new sign-ins and moving accounts between computers all have to agree on it.
+pub fn anisette_dir(data: &Path, profile: Option<&str>, group: Option<u32>) -> PathBuf {
+    match (profile, group) {
+        (Some(profile @ (MAC_ANISETTE_PROFILE | WINDOWS_ANISETTE_PROFILE)), group) => data
+            .join(format!("anisette-{profile}"))
+            .join(match group {
+                Some(group) => format!("group-{group}"),
+                None => "machine".to_string(),
+            }),
+        (_, None) => data.to_path_buf(),
+        (_, Some(group)) => data.join("anisette").join(format!("group-{group}")),
+    }
+}
+
 /// The anisette state directory for an identity group, or the machine-wide one.
 ///
 /// Every sign-in carries a device fingerprint built from the `state.plist` in
@@ -73,16 +89,9 @@ fn load_window_icon() -> window::Icon {
 /// and must not change after sign-in, because Apple binds the issued tokens to
 /// the fingerprint.
 pub fn get_anisette_path(group: Option<u32>) -> PathBuf {
-    match group {
-        None => get_data_path(),
-        Some(group) => {
-            let dir = get_data_path()
-                .join("anisette")
-                .join(format!("group-{group}"));
-            fs::create_dir_all(&dir).ok();
-            dir
-        }
-    }
+    let dir = anisette_dir(&get_data_path(), None, group);
+    fs::create_dir_all(&dir).ok();
+    dir
 }
 
 /// The anisette profile every new sign-in uses: an identity from the Mac-backed
@@ -118,19 +127,19 @@ pub const WINDOWS_ANISETTE_PROFILE: &str = "windows";
 /// identity was created -- and handing it out again would put a second Apple
 /// ID on a device Apple has already seen.
 pub fn unused_identity(profile: &str, from: u32) -> u32 {
+    unused_identity_in(&get_data_path(), Some(profile), from)
+}
+
+/// [`unused_identity`] for any profile, under the data directory `data`.
+pub fn unused_identity_in(data: &Path, profile: Option<&str>, from: u32) -> u32 {
     let mut identity = from;
-    while anisette_identity_exists(profile, identity) {
+    while anisette_dir(data, profile, Some(identity))
+        .join("state.plist")
+        .exists()
+    {
         identity += 1;
     }
     identity
-}
-
-fn anisette_identity_exists(profile: &str, identity: u32) -> bool {
-    get_data_path()
-        .join(format!("anisette-{profile}"))
-        .join(format!("group-{identity}"))
-        .join("state.plist")
-        .exists()
 }
 
 /// The anisette configuration an account signs through.
@@ -152,12 +161,7 @@ pub fn anisette_config_for(
 ) -> plume_core::AnisetteConfiguration {
     let config = plume_core::AnisetteConfiguration::default();
     let profile_dir = |profile: &str| {
-        let dir = get_data_path()
-            .join(format!("anisette-{profile}"))
-            .join(match group {
-                Some(group) => format!("group-{group}"),
-                None => "machine".to_string(),
-            });
+        let dir = anisette_dir(&get_data_path(), Some(profile), group);
         fs::create_dir_all(&dir).ok();
         dir
     };
