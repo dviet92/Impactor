@@ -56,6 +56,40 @@ const PROVISION_BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// -22421 (October 2026).
 pub(crate) const GSA_CLIENT_APP: &str = "com.apple.AuthKit/1 (com.apple.akd/1.0)";
 
+/// How a Mac names its OS in `X-MMe-Client-Info`, and what is sent instead.
+///
+/// Since 20 November 2026 Apple's edge answers any GrandSlam request whose
+/// client info reads `<... macOS;...>` with a generic HTML 503, before the
+/// credentials are read; the same description with `Mac OS X;` reaches the
+/// account check (SideStore issue #1745, confirmed by several users). Mac
+/// anisette servers advertise `macOS;`, which is still fine for provisioning,
+/// so only what goes to sign-in and developer services is renamed. The version
+/// and build stay: an old `Mac OS X;10.12.6` gets past the 503 but is then
+/// refused as too old (-22410).
+const MAC_OS_LABEL: &str = "macOS;";
+const ACCEPTED_MAC_OS_LABEL: &str = "Mac OS X;";
+
+/// `<model> <os;version;build> <app>` with the app segment set to
+/// [`GSA_CLIENT_APP`] and a `macOS;` label renamed (see [`MAC_OS_LABEL`]).
+/// A shape that is not three segments is passed through.
+fn sign_in_client_info(provided: String) -> String {
+    let segment = |n: usize| {
+        provided
+            .split('<')
+            .nth(n)
+            .and_then(|segment| segment.split('>').next())
+            .filter(|segment| !segment.is_empty())
+    };
+    let (Some(model), Some(os), Some(_app)) = (segment(1), segment(2), segment(3)) else {
+        return provided;
+    };
+    let os = match os.strip_prefix(MAC_OS_LABEL) {
+        Some(version) => format!("{ACCEPTED_MAC_OS_LABEL}{version}"),
+        None => os.to_string(),
+    };
+    format!("<{model}> <{os}> <{GSA_CLIENT_APP}>")
+}
+
 impl AnisetteData {
     /// Fetches anisette headers, retrying a failed provisioning.
     ///
@@ -161,23 +195,9 @@ impl AnisetteData {
                 return headers;
             };
 
-            // The description is `<model> <os;version;build> <app>`; the third
-            // segment names the client app. Swap it for the identity Apple
-            // currently accepts (see `GSA_CLIENT_APP`). If the provider ever
-            // changes the shape, keep its string as-is rather than panicking
-            // mid sign-in.
-            let client_info = match provided
-                .split('<')
-                .nth(3)
-                .and_then(|segment| segment.split('>').next())
-            {
-                Some(app_segment) if !app_segment.is_empty() => {
-                    provided.replace(app_segment, GSA_CLIENT_APP)
-                }
-                _ => provided,
-            };
-
-            headers.insert("X-Mme-Client-Info".to_owned(), client_info);
+            // Put in the terms Apple currently accepts; an unexpected shape is
+            // kept as-is rather than panicking mid sign-in.
+            headers.insert("X-Mme-Client-Info".to_owned(), sign_in_client_info(provided));
         }
 
         if app_info {
@@ -257,7 +277,7 @@ mod tests {
 
     /// What must actually go on the wire.
     const SENT: &str =
-        "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 
     fn data_with_client_info(client_info: &str) -> AnisetteData {
         let mut base_headers = HashMap::new();
@@ -296,13 +316,30 @@ mod tests {
             assert!(sent.ends_with(&format!("<{GSA_CLIENT_APP}>")), "{sent}");
         }
 
-        // Only the app segment moves; model and OS are the provider's.
+        // Model, version and build are the provider's.
         assert_eq!(
             data_with_client_info(PROVIDED)
                 .get_header("x-mme-client-info")
                 .unwrap(),
             SENT
         );
+    }
+
+    #[test]
+    fn a_mac_signs_in_as_mac_os_x() {
+        // What the Mac anisette server advertised in December 2026, answered
+        // with a 503 by Apple; and the same with the label Apple accepts.
+        let refused = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let accepted =
+            "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        for provided in [refused, accepted] {
+            let data = data_with_client_info(provided);
+            assert_eq!(data.get_header("x-mme-client-info").unwrap(), accepted);
+            assert_eq!(
+                data.to_plist(true, true, true)["X-Mme-Client-Info"].as_string(),
+                Some(accepted)
+            );
+        }
     }
 
     #[test]
