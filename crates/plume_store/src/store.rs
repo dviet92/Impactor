@@ -653,6 +653,18 @@ impl AccountStore {
             .count()
     }
 
+    /// The addresses of those accounts, in order, to be signed in again by hand.
+    pub fn emails_needing_sign_in(&self) -> Vec<String> {
+        let mut emails: Vec<String> = self
+            .accounts
+            .values()
+            .filter(|account| account.sign_in_needed())
+            .map(|account| account.email().clone())
+            .collect();
+        emails.sort_by_key(|email| email.to_lowercase());
+        emails
+    }
+
     /// Whether an install may be given `email`: it is stored, this run has not
     /// `refused` it, and Apple still accepts its session.
     fn is_usable(&self, email: &str, refused: &HashSet<String>) -> bool {
@@ -1691,6 +1703,7 @@ mod tests {
 
         store.mark_sign_in_needed_sync("a@x.com").unwrap();
         assert_eq!(store.accounts_needing_sign_in(), 1);
+        assert_eq!(store.emails_needing_sign_in(), ["a@x.com"]);
         for udid in ["d0", "d1", "new"] {
             assert_eq!(picked(&store, udid).as_deref(), Some("b@x.com"));
         }
@@ -1708,6 +1721,7 @@ mod tests {
         // Signing in again, however the address is typed, puts it back.
         store.insert_account(account("A@X.com"));
         assert_eq!(store.accounts_needing_sign_in(), 0);
+        assert!(store.emails_needing_sign_in().is_empty());
         assert_eq!(picked(&store, "d0").as_deref(), Some("A@X.com"));
     }
 

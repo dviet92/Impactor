@@ -98,6 +98,9 @@ pub enum Message {
     ShowBulkAdd,
     ExportAccounts,
     ImportAccounts,
+    /// Put the addresses of the accounts marked "sign in again" on the
+    /// clipboard, one per line.
+    CopySignInNeeded,
     SelectAccount(usize),
     RemoveAccount(usize),
     /// Mark the selected account as full for the week, or take the mark off.
@@ -137,6 +140,9 @@ pub struct SettingsScreen {
     bulk_gap_draft: Option<String>,
     rate_limit_wait_draft: Option<String>,
     install_parallel_draft: Option<String>,
+    /// How many addresses the copy button last put on the clipboard; the
+    /// button says so while that is still the number marked.
+    copied_sign_in: Option<usize>,
 }
 
 impl SettingsScreen {
@@ -152,7 +158,12 @@ impl SettingsScreen {
             bulk_gap_draft: None,
             rate_limit_wait_draft: None,
             install_parallel_draft: None,
+            copied_sign_in: None,
         }
+    }
+
+    pub fn set_copied_sign_in(&mut self, count: usize) {
+        self.copied_sign_in = Some(count);
     }
 
     pub fn tab(&self) -> Tab {
@@ -443,6 +454,10 @@ impl SettingsScreen {
 
         content = content.push(self.view_account_buttons(selected_index, selected_marked));
         content = content.push(self.view_transfer_buttons(!accounts.is_empty()));
+        let sign_in_needed = store.accounts_needing_sign_in();
+        if sign_in_needed > 0 {
+            content = content.push(self.view_copy_sign_in_needed(sign_in_needed));
+        }
 
         content.into()
     }
@@ -601,6 +616,21 @@ impl SettingsScreen {
         ]
         .spacing(appearance::THEME_PADDING)
         .into()
+    }
+
+    /// Shown only while some account is marked "sign in again".
+    fn view_copy_sign_in_needed(&self, count: usize) -> Element<'_, Message> {
+        let label = if self.copied_sign_in == Some(count) {
+            t!("settings_sign_in_needed_copied", count = count)
+        } else {
+            t!("settings_copy_sign_in_needed", count = count)
+        };
+
+        button(appearance::icon_text(appearance::FILE, label.into(), None))
+            .on_press(Message::CopySignInNeeded)
+            .style(appearance::s_button)
+            .width(Fill)
+            .into()
     }
 
     /// The account actions on one row. Everything that needs an account stays

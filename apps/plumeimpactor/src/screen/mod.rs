@@ -954,6 +954,18 @@ impl Impactor {
                         settings::Message::ImportAccounts => {
                             Task::done(Message::Transfer(transfer::Message::ShowImport))
                         }
+                        settings::Message::CopySignInNeeded => {
+                            let emails = self
+                                .account_store
+                                .as_ref()
+                                .map(|store| store.emails_needing_sign_in())
+                                .unwrap_or_default();
+                            if emails.is_empty() {
+                                return Task::none();
+                            }
+                            screen.set_copied_sign_in(emails.len());
+                            iced::clipboard::write(emails.join("\r\n"))
+                        }
                         settings::Message::ToggleAutoAccount(enabled) => {
                             if let Some(store) = &mut self.account_store {
                                 if let Err(err) = store.set_auto_select_account_sync(enabled) {
