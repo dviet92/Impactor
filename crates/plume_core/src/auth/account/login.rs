@@ -58,6 +58,18 @@ fn redact_email(email: &str) -> String {
     }
 }
 
+/// What the password is stretched from: its SHA-256, which accounts Apple still
+/// keeps under the older `s2k_fo` scheme want written out as hex. We offer both
+/// schemes and Apple's answer names the one in use; taken for `s2k`, such an
+/// account answers "wrong password" (-22406) to the right one.
+fn password_key(protocol: &str, password: &str) -> Vec<u8> {
+    let digest = Sha256::digest(password.as_bytes());
+    match protocol {
+        "s2k_fo" => hex::encode(digest).into_bytes(),
+        _ => digest.to_vec(),
+    }
+}
+
 impl Account {
     pub async fn login(
         appleid_closure: impl Fn() -> Result<(String, String), String>,
@@ -428,11 +440,12 @@ impl Account {
         let iters = res.get("i").unwrap().as_signed_integer().unwrap();
         let c = res.get("c").unwrap().as_string().unwrap();
 
-        let hashed_password = Sha256::digest(password.as_bytes());
+        let protocol = res.get("sp").and_then(|sp| sp.as_string()).unwrap_or("s2k");
+        let password_key = password_key(protocol, &password);
 
         let mut password_buf = [0u8; 32];
         pbkdf2::pbkdf2::<hmac::Hmac<Sha256>>(
-            &hashed_password,
+            &password_key,
             salt,
             iters as u32,
             &mut password_buf,
@@ -533,5 +546,17 @@ impl Account {
         }
 
         locked.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_password_is_prepared_the_way_the_account_asks_for() {
+        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(password_key("s2k", "abc"), hex::decode(hex).unwrap());
+        assert_eq!(password_key("s2k_fo", "abc"), hex.as_bytes());
     }
 }
