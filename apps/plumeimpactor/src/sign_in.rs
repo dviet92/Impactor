@@ -27,6 +27,17 @@ pub const NOT_NOW: &str = "Could not sign in again for now";
 /// each time is what turns a rate limit into a block.
 const PAUSE: Duration = Duration::from_secs(10 * 60);
 
+/// Apple's "possible environment mismatch": it does not know the machine the
+/// request came from. About one in three identities fresh from the Mac anisette
+/// server is like that (9 of 27 tried on 23 December 2026). Such an identity
+/// is still refused minutes later, while the next one usually works. Answered
+/// before the password is looked at, so it says nothing about the account.
+const UNKNOWN_MACHINE: i64 = -29004;
+
+/// How many identities one sign-in goes through before giving up, shared ones
+/// included.
+const IDENTITY_ATTEMPTS: usize = 5;
+
 /// Set when an account was changed on disk behind the window's back.
 static STORE_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -66,27 +77,50 @@ fn store_path() -> PathBuf {
     defaults::get_data_path().join("accounts.json")
 }
 
-/// The device identity a sign-in through `profile` uses: one of its own, held
-/// by no stored account and not yet on disk. A store that cannot be read only
-/// loses the first half of that check.
-fn identity_for_sign_in(profile: &str) -> u32 {
-    let from = match AccountStore::load_sync(&Some(store_path())) {
-        Ok(store) => store.identity_for_new_sign_in(),
+/// The device identity `email` signs in under through `profile`: one other
+/// accounts use, if the settings let it join them and Apple has not `refused`
+/// it just now, or else a new one, held by no stored account and not yet on
+/// disk. A store that cannot be read leaves only that last check.
+fn identity_for_sign_in(profile: &str, email: &str, refused: &[u32]) -> u32 {
+    match AccountStore::load_sync(&Some(store_path())) {
+        Ok(store) => pick_identity(&store, &defaults::get_data_path(), profile, email, refused),
         Err(err) => {
             log::warn!(
                 "[login] could not read account store ({err}); picking an identity from disk alone"
             );
-            0
+            defaults::unused_identity(profile, 0)
         }
-    };
-    defaults::unused_identity(profile, from)
+    }
+}
+
+fn pick_identity(
+    store: &AccountStore,
+    data: &Path,
+    profile: &str,
+    email: &str,
+    refused: &[u32],
+) -> u32 {
+    store
+        .identities_with_room(profile, email, chrono::Utc::now())
+        .into_iter()
+        .find(|identity| {
+            // One whose files are gone would be created anew under the old
+            // number, as a device its other accounts never signed in on.
+            !refused.contains(identity)
+                && defaults::anisette_dir(data, Some(profile), Some(*identity))
+                    .join("state.plist")
+                    .exists()
+        })
+        .unwrap_or_else(|| {
+            defaults::unused_identity_in(data, Some(profile), store.identity_for_new_sign_in())
+        })
 }
 
 /// Signs an Apple ID in and returns its account, ready to be stored.
 ///
 /// Every sign-in, new or repeated, goes through the current sign-in anisette
-/// profile under a device identity of its own. Both are decided before the
-/// request and written onto the account after: Apple binds the tokens to the
+/// profile, under a device identity of its own or one shared as the settings
+/// allow. Both are decided before the request and written onto the account after: Apple binds the tokens to the
 /// fingerprint that asked, so signing later with a different one gets them
 /// rejected.
 pub async fn sign_in(
@@ -95,21 +129,27 @@ pub async fn sign_in(
     two_factor: impl Fn(TwoFactorRequest) -> Result<TwoFactorAction, String>,
 ) -> Result<GsaAccount, Error> {
     let profile = defaults::SIGN_IN_ANISETTE_PROFILE;
-    let identity = identity_for_sign_in(profile);
-    log::info!(
-        "[login] identity for {}: {profile} group {identity}",
-        redact_email(&email)
-    );
-
     let asked_for_code = Cell::new(false);
-    let session = Account::login(
-        || Ok((email.clone(), password.clone())),
-        |request| {
-            asked_for_code.set(true);
-            two_factor(request)
-        },
-        defaults::anisette_config_for(Some(profile), Some(identity)),
-    )
+    let mut tried = Vec::new();
+    let (identity, session) = with_known_machine(async || {
+        // Coming back here means Apple refused the ones tried so far.
+        let identity = identity_for_sign_in(profile, &email, &tried);
+        tried.push(identity);
+        log::info!(
+            "[login] identity for {}: {profile} group {identity}",
+            redact_email(&email)
+        );
+        let session = Account::login(
+            || Ok((email.clone(), password.clone())),
+            |request| {
+                asked_for_code.set(true);
+                two_factor(request)
+            },
+            defaults::anisette_config_for(Some(profile), Some(identity)),
+        )
+        .await?;
+        Ok((identity, session))
+    })
     .await?;
 
     let mut account = plume_store::account_from_session(email, session).await?;
@@ -118,6 +158,28 @@ pub async fn sign_in(
     account.set_password(Some(password));
     account.set_two_factor(asked_for_code.get());
     Ok(account)
+}
+
+/// Runs `attempt`, a sign-in under another identity each time, until Apple knows
+/// the machine. Any other answer is final.
+async fn with_known_machine<T>(
+    mut attempt: impl AsyncFnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    for tried in 1..=IDENTITY_ATTEMPTS {
+        match attempt().await {
+            Err(Error::AuthSrpWithMessage(UNKNOWN_MACHINE, _)) => log::warn!(
+                "[login] Apple does not know this identity ({tried} of {IDENTITY_ATTEMPTS})"
+            ),
+            other => return other,
+        }
+    }
+    Err(Error::AuthSrpWithMessage(
+        -1,
+        format!(
+            "Apple refused {IDENTITY_ATTEMPTS} device identities in a row. This is not a \
+             wrong password. Try again in a few minutes."
+        ),
+    ))
 }
 
 /// An account's developer session, known to work.
@@ -200,7 +262,8 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         match error {
             // -1 is what the sign-in reports once its own retries of a busy
-            // Apple, a rate limit or a dropped connection are used up.
+            // Apple, a rate limit, a dropped connection or an identity Apple
+            // does not know are used up.
             Error::AuthSrpWithMessage(-1, reason) => Self::NotNow(reason),
             Error::Reqwest(_)
             | Error::AppleBusy(_)
@@ -464,6 +527,72 @@ mod tests {
 
         let (_, tried) = saved.renew(&mut sign_ins, Ok(())).await;
         assert!(!tried);
+    }
+
+    #[test]
+    fn a_shared_identity_is_used_until_apple_refuses_it() {
+        let data = std::env::temp_dir().join(format!("plume_identities_{}", uuid::Uuid::new_v4()));
+        let on_disk = |identity: u32| {
+            let dir = defaults::anisette_dir(&data, Some("mac"), Some(identity));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("state.plist"), "").unwrap();
+        };
+        let saved = Saved::new(None, false);
+        let mut store = saved.store();
+        let mut network = store.network().clone();
+        network.accounts_per_identity = 3;
+        store.set_network_sync(network).unwrap();
+        // Two identities in use, the first without its files.
+        for (email, identity) in [("b@x.com", 0), ("c@x.com", 1)] {
+            let mut account = GsaAccount::new(
+                email.to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            );
+            account.set_anisette_profile(Some("mac".to_string()));
+            account.set_identity_group(Some(identity));
+            store.accounts_add_sync(account).unwrap();
+        }
+        on_disk(1);
+        on_disk(2);
+
+        let pick = |refused: &[u32]| pick_identity(&store, &data, "mac", "new@x.com", refused);
+        assert_eq!(pick(&[]), 1);
+        // 2 is on disk but nobody's: a sign-in that failed left it.
+        assert_eq!(pick(&[1]), 3);
+
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[tokio::test]
+    async fn an_identity_apple_does_not_know_is_swapped_for_another() {
+        let refuse = |code| Err::<(), _>(Error::AuthSrpWithMessage(code, "no".to_string()));
+        let run = async |answers: &[i64]| {
+            let mut tried = 0;
+            let result = with_known_machine(async || {
+                tried += 1;
+                match answers.get(tried - 1).copied().unwrap_or(UNKNOWN_MACHINE) {
+                    0 => Ok(()),
+                    code => refuse(code),
+                }
+            })
+            .await;
+            (result, tried)
+        };
+
+        let (result, tried) = run(&[UNKNOWN_MACHINE, UNKNOWN_MACHINE, 0]).await;
+        assert!(result.is_ok() && tried == 3);
+
+        // A wrong password is not worth a second identity.
+        let (result, tried) = run(&[-22406]).await;
+        assert!(result.is_err() && tried == 1);
+
+        // Never the account's fault, so it must not end up marked.
+        let (result, tried) = run(&[]).await;
+        assert_eq!(tried, IDENTITY_ATTEMPTS);
+        assert!(matches!(Failure::from(result.unwrap_err()), Failure::NotNow(_)));
     }
 
     #[tokio::test]

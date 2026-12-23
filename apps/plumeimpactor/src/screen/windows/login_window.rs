@@ -41,6 +41,9 @@ pub struct LoginWindow {
     /// Position in a bulk add run, as (index, total). Only used for the header,
     /// so the user can tell which account of the list is being asked about.
     queue_position: Option<(usize, usize)>,
+    /// Signing a stored account in again from its saved password: only its
+    /// session is replaced, it does not become a newly added account.
+    renew: bool,
 }
 
 impl LoginWindow {
@@ -57,8 +60,11 @@ impl LoginWindow {
         email: String,
         password: String,
         position: (usize, usize),
+        renew: bool,
     ) -> (Self, Task<Message>) {
-        Self::open(email, password, Some(position), true)
+        let (mut window, task) = Self::open(email, password, Some(position), true);
+        window.renew = renew;
+        (window, task)
     }
 
     fn open(
@@ -95,6 +101,7 @@ impl LoginWindow {
                 trusted_phones: Vec::new(),
                 two_factor_tx: None,
                 queue_position,
+                renew: false,
             },
             open_task,
         )
@@ -189,7 +196,14 @@ impl LoginWindow {
                     .unwrap()
                     .block_on(async { AccountStore::load(&Some(path.clone())).await })
                 {
-                    let _ = store.accounts_add_sync(account);
+                    let saved = if self.renew {
+                        store.renew_session_sync(&account)
+                    } else {
+                        store.accounts_add_sync(account)
+                    };
+                    if let Err(e) = saved {
+                        log::error!("Failed to save the signed-in account: {e}");
+                    }
                 }
 
                 if let Some(id) = self.window_id {

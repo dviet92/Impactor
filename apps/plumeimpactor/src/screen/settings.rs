@@ -101,6 +101,8 @@ pub enum Message {
     /// Put the addresses of the accounts marked "sign in again" on the
     /// clipboard, one per line.
     CopySignInNeeded,
+    /// Sign those with a saved password and no 2FA in again.
+    SignInAgain,
     SelectAccount(usize),
     RemoveAccount(usize),
     /// Mark the selected account as full for the week, or take the mark off.
@@ -124,6 +126,7 @@ pub enum Message {
     BulkGapEdited(String),
     RateLimitWaitEdited(String),
     InstallParallelEdited(String),
+    AccountsPerIdentityEdited(String),
 }
 
 #[derive(Debug)]
@@ -140,6 +143,7 @@ pub struct SettingsScreen {
     bulk_gap_draft: Option<String>,
     rate_limit_wait_draft: Option<String>,
     install_parallel_draft: Option<String>,
+    accounts_per_identity_draft: Option<String>,
     /// How many addresses the copy button last put on the clipboard; the
     /// button says so while that is still the number marked.
     copied_sign_in: Option<usize>,
@@ -158,6 +162,7 @@ impl SettingsScreen {
             bulk_gap_draft: None,
             rate_limit_wait_draft: None,
             install_parallel_draft: None,
+            accounts_per_identity_draft: None,
             copied_sign_in: None,
         }
     }
@@ -240,6 +245,10 @@ impl SettingsScreen {
                 self.install_parallel_draft = Some(draft);
                 Task::none()
             }
+            Message::AccountsPerIdentityEdited(draft) => {
+                self.accounts_per_identity_draft = Some(draft);
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -290,6 +299,10 @@ impl SettingsScreen {
         let selected_index = store
             .selected_account()
             .and_then(|acc| accounts.iter().position(|(e, _)| *e == acc.email()));
+
+        // One reading of the clock for the whole list, so no two rows disagree
+        // about which sign-ins still count.
+        let now = chrono::Utc::now();
 
         let mut content = column![].spacing(appearance::THEME_PADDING);
 
@@ -365,7 +378,21 @@ impl SettingsScreen {
                         if !status.is_empty() {
                             status.push(' ');
                         }
-                        status.push_str(&t!("settings_identity_group", group = group + 1));
+                        let sharing = store.accounts_per_identity();
+                        if sharing > 1 {
+                            status.push_str(&t!(
+                                "settings_identity_group_shared",
+                                group = group + 1,
+                                used = store.identity_sign_ins(
+                                    account.anisette_profile(),
+                                    group,
+                                    now
+                                ),
+                                max = sharing
+                            ));
+                        } else {
+                            status.push_str(&t!("settings_identity_group", group = group + 1));
+                        }
                     }
 
                     // The day this account last signed a device. The counters
@@ -456,7 +483,10 @@ impl SettingsScreen {
         content = content.push(self.view_transfer_buttons(!accounts.is_empty()));
         let sign_in_needed = store.accounts_needing_sign_in();
         if sign_in_needed > 0 {
-            content = content.push(self.view_copy_sign_in_needed(sign_in_needed));
+            content = content.push(self.view_sign_in_needed(
+                sign_in_needed,
+                store.accounts_to_sign_in_again().len(),
+            ));
         }
 
         content.into()
@@ -565,6 +595,26 @@ impl SettingsScreen {
         ]
         .spacing(appearance::THEME_PADDING);
 
+        let per_identity = self
+            .accounts_per_identity_draft
+            .clone()
+            .unwrap_or_else(|| network.accounts_per_identity.to_string());
+        let identity_block = column![
+            text(t!("settings_identities")).size(appearance::THEME_FONT_SIZE + 1.0),
+            text(t!("settings_identities_hint")).size(appearance::THEME_FONT_SIZE - 2.0),
+            number_field(
+                t!(
+                    "settings_accounts_per_identity",
+                    hours = plume_store::IDENTITY_WINDOW_HOURS
+                )
+                .to_string(),
+                per_identity,
+                t!("settings_apple_ids").to_string(),
+                Message::AccountsPerIdentityEdited
+            ),
+        ]
+        .spacing(appearance::THEME_PADDING);
+
         let install_block = column![
             text(t!("settings_installing")).size(appearance::THEME_FONT_SIZE + 1.0),
             text(t!("settings_install_hint")).size(appearance::THEME_FONT_SIZE - 2.0),
@@ -578,7 +628,7 @@ impl SettingsScreen {
         .spacing(appearance::THEME_PADDING);
 
         scrollable(
-            column![proxy_block, waits_block, install_block]
+            column![proxy_block, waits_block, identity_block, install_block]
                 .spacing(appearance::THEME_PADDING * 2.0)
                 .padding(iced::Padding::ZERO.right(appearance::THEME_PADDING)),
         )
@@ -618,18 +668,32 @@ impl SettingsScreen {
         .into()
     }
 
-    /// Shown only while some account is marked "sign in again".
-    fn view_copy_sign_in_needed(&self, count: usize) -> Element<'_, Message> {
+    /// Shown only while some account is marked "sign in again": `count` of
+    /// them, `ready` of which can be signed in without typing anything.
+    fn view_sign_in_needed(&self, count: usize, ready: usize) -> Element<'_, Message> {
         let label = if self.copied_sign_in == Some(count) {
             t!("settings_sign_in_needed_copied", count = count)
         } else {
             t!("settings_copy_sign_in_needed", count = count)
         };
 
-        button(appearance::icon_text(appearance::FILE, label.into(), None))
+        let copy = button(appearance::icon_text(appearance::FILE, label.into(), None))
             .on_press(Message::CopySignInNeeded)
             .style(appearance::s_button)
-            .width(Fill)
+            .width(iced::Length::FillPortion(3));
+        let sign_in = (ready > 0).then(|| {
+            button(appearance::icon_text(
+                appearance::WRENCH,
+                t!("settings_sign_in_again", count = ready).into(),
+                None,
+            ))
+            .on_press(Message::SignInAgain)
+            .style(appearance::p_button)
+            .width(iced::Length::FillPortion(2))
+        });
+
+        row![sign_in, copy]
+            .spacing(appearance::THEME_PADDING)
             .into()
     }
 

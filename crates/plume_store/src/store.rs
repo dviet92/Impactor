@@ -28,6 +28,12 @@ pub const DEFAULT_RATE_LIMIT_WAIT_SECS: u64 = 30;
 /// One turns the parallelism off and restores the old device-after-device run.
 pub const DEFAULT_INSTALL_PARALLEL: u64 = 4;
 
+/// The span over which sign-ins count against a shared device identity.
+pub const IDENTITY_WINDOW_HOURS: i64 = 24;
+
+/// A typo like 500 must not put every account on one identity.
+const MAX_ACCOUNTS_PER_IDENTITY: u64 = 100;
+
 /// How Apple is reached and how patiently: the "Connection" tab in Settings.
 ///
 /// Both waits exist because Apple rate limits sign-ins per network address and
@@ -49,6 +55,14 @@ pub struct NetworkSettings {
     /// How many devices a run transfers to at once.
     #[serde(default = "default_install_parallel")]
     pub install_parallel: u64,
+    /// How many Apple IDs may sign in under one device identity within
+    /// [`IDENTITY_WINDOW_HOURS`]. 1 gives every sign-in an identity of its own.
+    #[serde(default = "default_accounts_per_identity")]
+    pub accounts_per_identity: u64,
+}
+
+fn default_accounts_per_identity() -> u64 {
+    1
 }
 
 fn default_bulk_gap_secs() -> u64 {
@@ -70,6 +84,7 @@ impl Default for NetworkSettings {
             bulk_gap_secs: DEFAULT_BULK_GAP_SECS,
             rate_limit_wait_secs: DEFAULT_RATE_LIMIT_WAIT_SECS,
             install_parallel: DEFAULT_INSTALL_PARALLEL,
+            accounts_per_identity: default_accounts_per_identity(),
         }
     }
 }
@@ -526,16 +541,71 @@ impl AccountStore {
         self.save_sync()
     }
 
-    /// The device identity a sign-in should use: a number no stored account
-    /// holds, so every sign-in -- a new account, or one signing in again --
-    /// gets an identity of its own.
+    /// How many Apple IDs may sign in under one identity a day, held to a sane
+    /// range however the file was edited.
+    pub fn accounts_per_identity(&self) -> usize {
+        self.network
+            .accounts_per_identity
+            .clamp(1, MAX_ACCOUNTS_PER_IDENTITY) as usize
+    }
+
+    /// How many stored accounts signed in under identity `group` of `profile`
+    /// in the [`IDENTITY_WINDOW_HOURS`] up to `now`.
+    pub fn identity_sign_ins(&self, profile: Option<&str>, group: u32, now: DateTime<Utc>) -> usize {
+        self.identity_sign_ins_besides("", profile, group, now)
+    }
+
+    fn identity_sign_ins_besides(
+        &self,
+        email: &str,
+        profile: Option<&str>,
+        group: u32,
+        now: DateTime<Utc>,
+    ) -> usize {
+        let cutoff = now - Duration::hours(IDENTITY_WINDOW_HOURS);
+        self.accounts
+            .values()
+            .filter(|account| {
+                account.identity_group() == Some(group)
+                    && account.anisette_profile() == profile
+                    && !account.email().eq_ignore_ascii_case(email)
+                    && account.signed_in_at().is_some_and(|at| at > cutoff)
+            })
+            .count()
+    }
+
+    /// The identities of `profile` already in use that `email` may sign in
+    /// under as well, in the order to try them. None while every sign-in is to
+    /// get its own ([`NetworkSettings::accounts_per_identity`]).
+    ///
+    /// The limit is a rate, not a total: what Apple watches is how many Apple
+    /// IDs one device signs in in a short span, so an identity that was full
+    /// yesterday takes accounts again today.
+    pub fn identities_with_room(&self, profile: &str, email: &str, now: DateTime<Utc>) -> Vec<u32> {
+        let size = self.accounts_per_identity();
+        if size <= 1 {
+            return Vec::new();
+        }
+
+        let used: std::collections::BTreeSet<u32> = self
+            .accounts
+            .values()
+            .filter(|account| account.anisette_profile() == Some(profile))
+            .filter_map(GsaAccount::identity_group)
+            .collect();
+        used.into_iter()
+            .filter(|group| {
+                self.identity_sign_ins_besides(email, Some(profile), *group, now) < size
+            })
+            .collect()
+    }
+
+    /// The number for a new device identity: one no stored account holds.
     ///
     /// Decided before the sign-in, because the tokens it produces are bound to
     /// whichever identity made the request; the number is then written onto
-    /// the account ([`GsaAccount::identity_group`]) and never changes. This
-    /// replaces sharing one identity among several Apple IDs (the "group Apple
-    /// IDs into shared device identities" setting, removed 25/11/2026).
-    /// Accounts signed in under a shared identity before keep it.
+    /// the account ([`GsaAccount::identity_group`]) and stays until the next
+    /// sign-in, whatever the sharing setting becomes.
     ///
     /// Only accounts are looked at; the caller still skips a number whose
     /// identity already exists on disk, left by an account since removed or a
@@ -678,6 +748,20 @@ impl AccountStore {
             .collect();
         emails.sort_by_key(|email| email.to_lowercase());
         emails
+    }
+
+    /// Those of them that can be signed in again without typing anything: the
+    /// password is saved and Apple asked for no verification code last time.
+    pub fn accounts_to_sign_in_again(&self) -> Vec<&GsaAccount> {
+        let mut accounts: Vec<&GsaAccount> = self
+            .accounts
+            .values()
+            .filter(|account| {
+                account.sign_in_needed() && account.password().is_some() && !account.two_factor()
+            })
+            .collect();
+        accounts.sort_by_key(|account| account.email().to_lowercase());
+        accounts
     }
 
     /// Whether an install may be given `email`: it is stored, this run has not
@@ -1741,6 +1825,31 @@ mod tests {
     }
 
     #[test]
+    fn only_marked_accounts_with_a_password_and_no_code_sign_in_by_button() {
+        let mut store = AccountStore::default();
+        for (email, password, two_factor, marked) in [
+            ("ready@x.com", true, false, true),
+            ("Also@x.com", true, false, true),
+            ("code@x.com", true, true, true),
+            ("nopass@x.com", false, false, true),
+            ("fine@x.com", true, false, false),
+        ] {
+            let mut account = account(email);
+            account.set_password(password.then(|| "secret".to_string()));
+            account.set_two_factor(two_factor);
+            account.set_sign_in_needed(marked);
+            store.insert_account(account);
+        }
+
+        let emails: Vec<_> = store
+            .accounts_to_sign_in_again()
+            .into_iter()
+            .map(|account| account.email().as_str())
+            .collect();
+        assert_eq!(emails, ["Also@x.com", "ready@x.com"]);
+    }
+
+    #[test]
     fn a_renewed_session_changes_nothing_else_about_the_account() {
         let now = Utc::now();
         let added = now - Duration::days(30);
@@ -2121,6 +2230,75 @@ mod tests {
         assert_eq!(store.get_account("A@X.com").unwrap().identity_group(), Some(2));
     }
 
+    /// Signs `email` in at `now` the way the app does, sharing if it may.
+    fn sign_in_sharing(store: &mut AccountStore, email: &str, now: DateTime<Utc>) -> u32 {
+        let identity = store
+            .identities_with_room("mac", email, now)
+            .first()
+            .copied()
+            .unwrap_or_else(|| store.identity_for_new_sign_in());
+        let mut account = account_in_group(email, Some(identity));
+        account.set_anisette_profile(Some("mac".to_string()));
+        account.set_signed_in_at(Some(now));
+        store.insert_account(account);
+        identity
+    }
+
+    #[test]
+    fn an_identity_takes_as_many_accounts_a_day_as_the_setting_says() {
+        let now = Utc::now();
+        let mut store = AccountStore::default();
+        // Same number, another profile: a different device altogether.
+        let mut other = account_in_group("windows@x.com", Some(0));
+        other.set_anisette_profile(Some("windows".to_string()));
+        store.insert_account(other);
+
+        // Out of the box nothing is shared.
+        assert_eq!(sign_in_sharing(&mut store, "own1@x.com", now), 1);
+        assert_eq!(sign_in_sharing(&mut store, "own2@x.com", now), 2);
+
+        store.network.accounts_per_identity = 3;
+        let placed: Vec<u32> = (0..6)
+            .map(|i| sign_in_sharing(&mut store, &format!("a{i}@x.com"), now))
+            .collect();
+        assert_eq!(placed, [1, 1, 2, 2, 3, 3]);
+        assert_eq!(store.identity_sign_ins(Some("mac"), 1, now), 3);
+        assert_eq!(store.identity_sign_ins(Some("windows"), 1, now), 0);
+
+        // Signing in again does not take a second place.
+        assert_eq!(sign_in_sharing(&mut store, "A0@x.com", now), 1);
+        assert_eq!(store.identity_sign_ins(Some("mac"), 1, now), 3);
+
+        // Tomorrow they all have room; just before that, only 3 does.
+        let almost = now + Duration::hours(IDENTITY_WINDOW_HOURS) - Duration::minutes(1);
+        assert_eq!(store.identities_with_room("mac", "new@x.com", almost), [3]);
+        let tomorrow = now + Duration::hours(IDENTITY_WINDOW_HOURS);
+        assert_eq!(store.identities_with_room("mac", "new@x.com", tomorrow), [1, 2, 3]);
+
+        // Back to 1: nobody is put on a shared one, whatever its age.
+        store.network.accounts_per_identity = 0;
+        assert!(store.identities_with_room("mac", "new@x.com", tomorrow).is_empty());
+    }
+
+    #[test]
+    fn a_renewed_session_counts_against_its_identity() {
+        let now = Utc::now();
+        let last_week = now - Duration::days(7);
+        let mut store = AccountStore::default();
+        store.network.accounts_per_identity = 2;
+        let mut old = account_in_group("a@x.com", Some(0));
+        old.set_anisette_profile(Some("mac".to_string()));
+        old.set_added_at(Some(last_week));
+        old.set_signed_in_at(None);
+        store.insert_account(old.clone());
+        assert_eq!(store.identity_sign_ins(Some("mac"), 0, now), 0);
+
+        old.set_signed_in_at(Some(now));
+        store.renew_session_sync(&old).unwrap();
+        assert_eq!(store.get_account("a@x.com").unwrap().added_at(), Some(last_week));
+        assert_eq!(store.identity_sign_ins(Some("mac"), 0, now), 1);
+    }
+
     #[test]
     fn identities_shared_before_are_never_handed_out_again() {
         // Accounts from the shared-identity days: several on group 3, some on
@@ -2220,6 +2398,7 @@ mod tests {
         assert_eq!(store.network().bulk_gap_secs, DEFAULT_BULK_GAP_SECS);
         assert_eq!(store.network().install_parallel, DEFAULT_INSTALL_PARALLEL);
         assert_eq!(store.network().proxy_url, None);
+        assert_eq!(store.accounts_per_identity(), 1);
 
         let mut store = AccountStore::default();
         store.network = NetworkSettings {
@@ -2227,6 +2406,7 @@ mod tests {
             bulk_gap_secs: 0,
             rate_limit_wait_secs: 5,
             install_parallel: 8,
+            accounts_per_identity: 5,
         };
         let json = serde_json::to_string(&store).unwrap();
         let back: AccountStore = serde_json::from_str(&json).unwrap();

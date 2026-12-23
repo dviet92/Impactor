@@ -18,9 +18,8 @@ pub struct GsaAccount {
     /// Which device identity this account signed in with.
     ///
     /// `Some(n)` means the anisette state in the profile's `group-n/`
-    /// directory; `None` means the machine-wide identity. Every sign-in now
-    /// gets a number of its own (`AccountStore::identity_for_new_sign_in`);
-    /// accounts from when several Apple IDs shared a number keep theirs.
+    /// directory; `None` means the machine-wide identity. Several accounts may
+    /// share a number (`AccountStore::identities_with_room`).
     /// Fixed at sign-in, because the tokens Apple issued are bound to the
     /// identity that asked for them: signing or refreshing with a different
     /// one gets them rejected.
@@ -59,6 +58,10 @@ pub struct GsaAccount {
     /// again takes a person, password or not.
     #[serde(default)]
     two_factor: bool,
+    /// When the account last signed in, by hand or by itself. Unlike
+    /// `added_at` it also moves when only the session was renewed.
+    #[serde(default)]
+    signed_in_at: Option<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for GsaAccount {
@@ -94,6 +97,7 @@ impl GsaAccount {
             sign_in_needed: false,
             password: None,
             two_factor: false,
+            signed_in_at: Some(Utc::now()),
         }
     }
     pub fn email(&self) -> &String {
@@ -113,6 +117,14 @@ impl GsaAccount {
     }
     pub fn set_team_id(&mut self, team_id: String) {
         self.team_id = team_id;
+    }
+    /// When the account last signed in; for one from before that was kept,
+    /// when it was added, which every sign-in moved then.
+    pub fn signed_in_at(&self) -> Option<DateTime<Utc>> {
+        self.signed_in_at.or(self.added_at)
+    }
+    pub fn set_signed_in_at(&mut self, signed_in_at: Option<DateTime<Utc>>) {
+        self.signed_in_at = signed_in_at;
     }
     pub fn added_at(&self) -> Option<DateTime<Utc>> {
         self.added_at
@@ -167,6 +179,7 @@ impl GsaAccount {
         self.anisette_profile = fresh.anisette_profile.clone();
         self.password = fresh.password.clone();
         self.two_factor = fresh.two_factor;
+        self.signed_in_at = fresh.signed_in_at;
         self.sign_in_needed = false;
         if self.team_id.is_empty() {
             self.team_id = fresh.team_id.clone();

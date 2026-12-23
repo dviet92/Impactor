@@ -254,9 +254,30 @@ struct BulkAddQueue {
     added: Vec<String>,
     failed: Vec<String>,
     cancelled: bool,
+    /// Stored accounts being signed in again rather than a list being added.
+    renew: bool,
 }
 
 impl BulkAddQueue {
+    fn new(credentials: Vec<BulkCredential>, store: Option<&AccountStore>) -> Self {
+        Self {
+            total: credentials.len(),
+            gap: store
+                .map(|store| std::time::Duration::from_secs(store.network().bulk_gap_secs))
+                .unwrap_or(BULK_LOGIN_GAP),
+            pending: credentials.into(),
+            ..Self::default()
+        }
+    }
+
+    fn title(&self) -> String {
+        if self.renew {
+            rust_i18n::t!("sign_in_again_title").to_string()
+        } else {
+            rust_i18n::t!("bulk_add_title").to_string()
+        }
+    }
+
     /// Whether a sign-in failure was Apple's sign-in rate limit rather than
     /// anything about the account. Matched on the message plume_core builds
     /// for [`plume_core::Error::RateLimited`].
@@ -268,11 +289,13 @@ impl BulkAddQueue {
 impl BulkAddQueue {
     /// What to show once the run stops, either finished or cancelled.
     fn summary(&self) -> String {
-        let mut lines = vec![rust_i18n::t!(
-            "bulk_add_summary_counts",
-            added = self.added.len().to_string(),
-            failed = self.failed.len().to_string()
-        )
+        let done = self.added.len().to_string();
+        let failed = self.failed.len().to_string();
+        let mut lines = vec![if self.renew {
+            rust_i18n::t!("sign_in_again_summary_counts", done = done, failed = failed)
+        } else {
+            rust_i18n::t!("bulk_add_summary_counts", added = done, failed = failed)
+        }
         .to_string()];
 
         if !self.failed.is_empty() {
@@ -972,6 +995,34 @@ impl Impactor {
                             screen.set_copied_sign_in(emails.len());
                             iced::clipboard::write(emails.join("\r\n"))
                         }
+                        settings::Message::SignInAgain => {
+                            // The button stays in reach behind the sign-in
+                            // window of a run already going.
+                            if self.bulk_queue.is_some() {
+                                return Task::none();
+                            }
+                            let Some(store) = &self.account_store else {
+                                return Task::none();
+                            };
+                            let credentials: Vec<BulkCredential> = store
+                                .accounts_to_sign_in_again()
+                                .into_iter()
+                                .filter_map(|account| {
+                                    Some(BulkCredential {
+                                        email: account.email().clone(),
+                                        password: account.password()?.to_string(),
+                                    })
+                                })
+                                .collect();
+                            if credentials.is_empty() {
+                                return Task::none();
+                            }
+
+                            let mut queue = BulkAddQueue::new(credentials, Some(store));
+                            queue.renew = true;
+                            self.bulk_queue = Some(queue);
+                            Task::done(Message::BulkAddNext)
+                        }
                         settings::Message::ToggleAutoAccount(enabled) => {
                             if let Some(store) = &mut self.account_store {
                                 if let Err(err) = store.set_auto_select_account_sync(enabled) {
@@ -1069,6 +1120,18 @@ impl Impactor {
                                     network.bulk_gap_secs = seconds;
                                     if let Err(err) = store.set_network_sync(network) {
                                         log::error!("Failed to persist bulk gap: {err}");
+                                    }
+                                }
+                            }
+                            screen.update(msg).map(Message::SettingsScreen)
+                        }
+                        settings::Message::AccountsPerIdentityEdited(ref text) => {
+                            if let Ok(accounts) = text.trim().parse::<u64>() {
+                                if let Some(store) = &mut self.account_store {
+                                    let mut network = store.network().clone();
+                                    network.accounts_per_identity = accounts;
+                                    if let Err(err) = store.set_network_sync(network) {
+                                        log::error!("Failed to persist identity sharing: {err}");
                                     }
                                 }
                             }
@@ -1398,15 +1461,7 @@ impl Impactor {
                 // a list is used to mark a batch of accounts as "new" again so
                 // auto-pick reaches for them first. (Existing accounts used to
                 // be skipped here.)
-                let mut queue = BulkAddQueue::default();
-                queue.total = credentials.len();
-                queue.gap = self
-                    .account_store
-                    .as_ref()
-                    .map(|store| std::time::Duration::from_secs(store.network().bulk_gap_secs))
-                    .unwrap_or(BULK_LOGIN_GAP);
-                queue.pending.extend(credentials);
-
+                let mut queue = BulkAddQueue::new(credentials, self.account_store.as_ref());
                 queue.failed.extend(
                     malformed
                         .into_iter()
@@ -1430,7 +1485,7 @@ impl Impactor {
                 };
 
                 let Some(credential) = next else {
-                    let summary = queue.summary();
+                    let (title, summary) = (queue.title(), queue.summary());
                     self.bulk_queue = None;
                     self.bulk_waiting = false;
                     self.account_store = Some(Self::init_account_store_sync());
@@ -1443,7 +1498,7 @@ impl Impactor {
                     // Off the UI thread: rfd's dialog blocks until dismissed.
                     std::thread::spawn(move || {
                         rfd::MessageDialog::new()
-                            .set_title(&rust_i18n::t!("bulk_add_title").to_string())
+                            .set_title(&title)
                             .set_description(&summary)
                             .set_buttons(rfd::MessageButtons::Ok)
                             .show();
@@ -1485,14 +1540,15 @@ impl Impactor {
             Message::BulkAddOpen(credential, index, total) => {
                 self.bulk_waiting = false;
 
-                if self.bulk_queue.is_none() {
+                let Some(queue) = &self.bulk_queue else {
                     return Task::none();
-                }
+                };
 
                 let (login_window, task) = login_window::LoginWindow::new_for_queue(
                     credential.email,
                     credential.password,
                     (index, total),
+                    queue.renew,
                 );
                 let id = login_window.window_id().unwrap();
                 self.login_windows.insert(id, login_window);
