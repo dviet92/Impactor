@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -14,13 +15,28 @@ use crate::defaults::get_data_path;
 
 pub type ConnectedDevices = Arc<Mutex<HashMap<String, Device>>>;
 
+/// How many refreshes are running, in the daemon or started by hand.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_refreshing() -> bool {
+    RUNNING.load(Ordering::Acquire) > 0
+}
+
 struct RefreshGuard {
     udid: String,
     tasks: Arc<Mutex<HashSet<String>>>,
 }
 
+impl RefreshGuard {
+    fn new(udid: String, tasks: Arc<Mutex<HashSet<String>>>) -> Self {
+        RUNNING.fetch_add(1, Ordering::AcqRel);
+        Self { udid, tasks }
+    }
+}
+
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
         if let Ok(mut tasks) = self.tasks.lock() {
             tasks.remove(&self.udid);
             log::debug!("Released lock for device {}", self.udid);
@@ -150,10 +166,7 @@ impl RefreshDaemon {
         }
 
         // lock is released when this function returns
-        let _guard = RefreshGuard {
-            udid: device.udid.clone(),
-            tasks: self.active_tasks.clone(),
-        };
+        let _guard = RefreshGuard::new(device.udid.clone(), self.active_tasks.clone());
 
         log::info!("Starting refresh for app at {:?}", app.path);
 

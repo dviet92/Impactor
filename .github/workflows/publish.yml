@@ -1,0 +1,87 @@
+# Builds every push to main for Windows and releases it as `build-<n>`, which
+# is where the program looks for updates (apps/plumeimpactor/src/update.rs).
+#
+# <n> is this workflow's run number. It only ever grows, and starts over at 1 if
+# this file is renamed: programs already out there would then see no update.
+#
+# What is released here ends up on computers holding Apple ID passwords, so only
+# GitHub's own actions are used, and only the last job may write to the repo.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push makes the build of an older one pointless.
+concurrency:
+  group: publish
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - run: cargo test --locked -p plumeimpactor -p plume_store -p plume_core -p plume_utils -p omnisette -- --skip fetch_anisette
+
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - run: cargo build --locked --release -p plumeimpactor
+        env:
+          IMPACTOR_BUILD: ${{ github.run_number }}
+          # Stripped from the program anyway; without them linking is quicker.
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plumeimpactor
+          path: target/release/plumeimpactor.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plumeimpactor
+      - name: Describe the build
+        env:
+          BUILD: ${{ github.run_number }}
+        run: |
+          jq -n --argjson build "$BUILD" \
+            --argjson size "$(stat -c %s plumeimpactor.exe)" \
+            --arg sha256 "$(sha256sum plumeimpactor.exe | cut -d' ' -f1)" \
+            '{build: $build, size: $size, sha256: $sha256}' | tee latest.json
+      - name: Release it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD: ${{ github.run_number }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          printf '%s\n' "$MESSAGE" > notes.txt
+          gh release create "build-$BUILD" plumeimpactor.exe latest.json \
+            --target "$GITHUB_SHA" --title "Build $BUILD" --notes-file notes.txt --latest

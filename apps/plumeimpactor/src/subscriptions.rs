@@ -149,6 +149,26 @@ pub(crate) fn tray_menu_refresh_subscription() -> Subscription<Message> {
     })
 }
 
+pub(crate) fn update_subscription() -> Subscription<Message> {
+    Subscription::run(|| {
+        iced::stream::channel(
+            10,
+            |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+                use iced::futures::{SinkExt, StreamExt};
+                let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
+                crate::update::watch(move |release| {
+                    let _ = tx.unbounded_send(release);
+                });
+
+                while let Some(release) = rx.next().await {
+                    let message = Message::Update(crate::update::Message::Found(release));
+                    let _ = output.send(message).await;
+                }
+            },
+        )
+    })
+}
+
 pub(crate) fn certificate_reset_subscription() -> Subscription<Message> {
     Subscription::run(|| {
         iced::stream::channel(

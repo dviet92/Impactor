@@ -19,9 +19,9 @@ mod startup;
 mod subscriptions;
 mod transfer;
 mod tray;
+mod update;
 
 pub const APP_NAME: &str = "Impactor";
-pub const APP_NAME_VERSIONED: &str = concat!("Impactor", " - Version ", env!("CARGO_PKG_VERSION"));
 
 fn main() -> iced::Result {
     init_logging();
@@ -37,7 +37,7 @@ fn main() -> iced::Result {
     rust_i18n::set_locale("en");
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    let _single_instance = match SingleInstance::new(&crate::relaunch::single_instance_key()) {
+    let _single_instance = match single_instance() {
         Ok(instance) => {
             if !instance.is_single() {
                 if let Err(err) = crate::relaunch::notify_running_instance() {
@@ -85,6 +85,25 @@ fn main() -> iced::Result {
     screen::set_refresh_daemon_devices(connected_devices);
 
     run_daemon()
+}
+
+/// Takes the lock that keeps a second copy from running. Just after an update
+/// the copy that started this one is still closing, so it is given a moment.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn single_instance() -> single_instance::error::Result<SingleInstance> {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let instance = SingleInstance::new(&crate::relaunch::single_instance_key())?;
+        if instance.is_single()
+            || !update::was_updated_from_args()
+            || std::time::Instant::now() > give_up
+        {
+            return Ok(instance);
+        }
+        // Let go of it while waiting: the lock lives as long as any handle.
+        drop(instance);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// Sends log output to `impactor.log` in the data folder as well as stderr.
@@ -136,7 +155,7 @@ fn init_logging() {
 
     builder.init();
 
-    log::info!("==== Impactor {} starting ====", env!("CARGO_PKG_VERSION"));
+    log::info!("==== Impactor {} starting ====", update::version());
 }
 
 /// Writes every panic to `crash.log` in the data directory before it unwinds.
@@ -259,7 +278,7 @@ fn run_daemon() -> iced::Result {
         screen::Impactor::view,
     )
     .subscription(screen::Impactor::subscription)
-    .title(APP_NAME_VERSIONED)
+    .title(|_: &screen::Impactor, _| format!("{APP_NAME} - Version {}", update::version()))
     .theme(appearance::PlumeTheme::default().to_iced_theme())
     .settings(defaults::default_settings())
     .run()

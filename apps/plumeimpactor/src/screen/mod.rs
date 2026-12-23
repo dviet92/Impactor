@@ -20,6 +20,7 @@ use plume_utils::{Device, SignerOptions};
 
 use crate::subscriptions;
 use crate::tray::ImpactorTray;
+use crate::update::{self, Step, Update};
 use crate::{appearance, defaults};
 use windows::login_window;
 
@@ -106,6 +107,7 @@ pub enum Message {
 
     // Accounts to and from another computer
     Transfer(transfer::Message),
+    Update(update::Message),
 }
 
 /// Fallback pause between sign-ins during a bulk run, when the store has none.
@@ -350,6 +352,8 @@ pub struct Impactor {
     bulk_queue: Option<BulkAddQueue>,
     bulk_waiting: bool,
     transfer: Option<transfer::Prompt>,
+    /// A newer build, once one is out.
+    update: Option<Update>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -406,6 +410,7 @@ impl Impactor {
                 bulk_queue: None,
                 bulk_waiting: false,
                 transfer: None,
+                update: None,
             },
             open_task,
         )
@@ -1419,6 +1424,7 @@ impl Impactor {
                 Task::none()
             }
             Message::Transfer(msg) => self.update_transfer(msg).map(Message::Transfer),
+            Message::Update(msg) => self.update_program(msg),
             Message::BulkAddShow => {
                 self.bulk_add = Some(BulkAddPrompt::default());
                 Task::none()
@@ -1631,6 +1637,7 @@ impl Impactor {
             };
 
         let tray_menu_refresh_subscription = subscriptions::tray_menu_refresh_subscription();
+        let update_subscription = subscriptions::update_subscription();
         let certificate_reset_subscription = subscriptions::certificate_reset_subscription();
         let relaunch_subscription = subscriptions::relaunch_subscription();
 
@@ -1668,6 +1675,7 @@ impl Impactor {
             hover_subscription,
             progress_subscription,
             tray_menu_refresh_subscription,
+            update_subscription,
             certificate_reset_subscription,
             relaunch_subscription,
             close_subscription,
@@ -1686,7 +1694,10 @@ impl Impactor {
         let screen_content = self.view_current_screen(has_device);
         let top_bar = self.view_top_bar();
         let base: Element<'_, Message> =
-            container(column(vec![top_bar, screen_content]).spacing(appearance::THEME_PADDING))
+            container(
+                column![top_bar, self.view_update(), screen_content]
+                    .spacing(appearance::THEME_PADDING),
+            )
                 .padding(appearance::THEME_PADDING)
                 // Fill the window so an overlaid dialog gets the whole area to
                 // centre itself in; otherwise a short screen clips it.
@@ -1765,6 +1776,131 @@ impl Impactor {
         )
         .width(Fill)
         .into()
+    }
+
+    /// Whether closing now would cut something short: an install, a refresh, a
+    /// sign-in, or a half-filled export.
+    fn is_busy(&self) -> bool {
+        self.install_in_flight
+            || self.bulk_queue.is_some()
+            || !self.login_windows.is_empty()
+            || self.transfer.is_some()
+            || crate::refresh::is_refreshing()
+    }
+
+    fn update_program(&mut self, msg: update::Message) -> Task<Message> {
+        match msg {
+            update::Message::Found(release) => {
+                // Not over one already being fetched or waiting to start.
+                let taken = self
+                    .update
+                    .as_ref()
+                    .is_some_and(|update| matches!(update.step, Step::Downloading | Step::Ready));
+                if !taken {
+                    self.update = Some(Update {
+                        release,
+                        step: Step::Offered,
+                    });
+                }
+                Task::none()
+            }
+            update::Message::Go => {
+                let Some(update) = &mut self.update else {
+                    return Task::none();
+                };
+                match update.step {
+                    Step::Downloading => Task::none(),
+                    Step::Ready => self.restart_into_update(),
+                    Step::Offered | Step::Failed(_) => {
+                        update.step = Step::Downloading;
+                        let release = update.release.clone();
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(update::download(&release));
+                        });
+                        Task::perform(rx, |result| {
+                            let result =
+                                result.unwrap_or_else(|_| Err("the download stopped".to_string()));
+                            Message::Update(update::Message::Downloaded(result))
+                        })
+                    }
+                }
+            }
+            update::Message::Downloaded(result) => {
+                let Some(update) = &mut self.update else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(()) => {
+                        update.step = Step::Ready;
+                        self.restart_into_update()
+                    }
+                    Err(error) => {
+                        log::warn!("[update] download failed: {error}");
+                        update.step = Step::Failed(error);
+                        Task::none()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Leaves for the downloaded build, unless something is still running: the
+    /// button then stays, to be pressed once it is done.
+    fn restart_into_update(&mut self) -> Task<Message> {
+        if self.is_busy() {
+            return Task::none();
+        }
+        match update::restart_into_new() {
+            Ok(()) => Task::done(Message::Quit),
+            Err(error) => {
+                log::warn!("[update] could not start the new build: {error}");
+                if let Some(update) = &mut self.update {
+                    update.step = Step::Failed(error);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    /// One line under the device picker while a newer build is on offer.
+    fn view_update(&self) -> Option<Element<'_, Message>> {
+        let update = self.update.as_ref()?;
+        let build = update.release.build;
+        // Downloading gets in nobody's way; only the restart has to wait.
+        let must_wait = update.step == Step::Ready && self.is_busy();
+
+        let (label, action) = match &update.step {
+            Step::Offered => (
+                rust_i18n::t!("update_available", build = build),
+                Some(rust_i18n::t!("update_now")),
+            ),
+            Step::Downloading => (rust_i18n::t!("update_downloading", build = build), None),
+            Step::Ready if must_wait => (
+                rust_i18n::t!("update_waiting", build = build),
+                Some(rust_i18n::t!("update_restart")),
+            ),
+            Step::Ready => (
+                rust_i18n::t!("update_ready", build = build),
+                Some(rust_i18n::t!("update_restart")),
+            ),
+            Step::Failed(error) => (
+                rust_i18n::t!("update_failed", error = error.as_str()),
+                Some(rust_i18n::t!("update_retry")),
+            ),
+        };
+
+        let button = action.map(|action| {
+            button(text(action))
+                .style(appearance::p_button)
+                .on_press_maybe((!must_wait).then_some(Message::Update(update::Message::Go)))
+        });
+        Some(
+            row![text(label).width(Fill), button]
+                .align_y(iced::Alignment::Center)
+                .spacing(appearance::THEME_PADDING)
+                .into(),
+        )
     }
 
     /// Shown between sign-ins, when no login window is up and the app would
