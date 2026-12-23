@@ -84,14 +84,16 @@ impl Account {
             .await?;
         let status = req.status().as_u16();
         let mut new_state = req.json::<AuthenticationExtras>().await?;
+        // 201: this request itself made Apple send an SMS code, to the first
+        // trusted number.
         if status == 201 {
-            new_state.new_state = Some(LoginState::NeedsSMS2FAVerification(VerifyBody {
-                phone_number: PhoneNumber {
-                    id: new_state.trusted_phone_numbers.first().unwrap().id,
-                },
-                mode: "sms".to_string(),
-                security_code: None,
-            }));
+            new_state.new_state = new_state.trusted_phone_numbers.first().map(|phone| {
+                LoginState::NeedsSMS2FAVerification(VerifyBody {
+                    phone_number: PhoneNumber { id: phone.id },
+                    mode: "sms".to_string(),
+                    security_code: None,
+                })
+            });
         }
 
         Ok(new_state)

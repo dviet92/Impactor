@@ -7,6 +7,18 @@ use super::{DeveloperSession, QHResponseMeta};
 use crate::developer::strip_invalid_chars;
 use crate::developer_endpoint;
 
+/// The name an App ID is registered under. A name with no Latin letter in it
+/// has nothing left once the characters Apple refuses are gone, and an empty
+/// one is refused too, so the identifier stands in.
+fn app_id_name(name: &str, identifier: &str) -> String {
+    let stripped = strip_invalid_chars(name);
+    if stripped.is_empty() {
+        strip_invalid_chars(identifier)
+    } else {
+        stripped
+    }
+}
+
 impl DeveloperSession {
     pub async fn qh_list_app_ids(&self, team_id: &String) -> Result<AppIDsResponse, Error> {
         let endpoint = developer_endpoint!("/QH65B2/ios/listAppIds.action");
@@ -30,7 +42,7 @@ impl DeveloperSession {
 
         let mut body = Dictionary::new();
         body.insert("teamId".to_string(), Value::String(team_id.clone()));
-        body.insert("name".to_string(), Value::String(strip_invalid_chars(name)));
+        body.insert("name".to_string(), Value::String(app_id_name(name, identifier)));
         body.insert("identifier".to_string(), Value::String(identifier.clone()));
 
         let response = self.qh_send_request(&endpoint, Some(body)).await?;
@@ -184,4 +196,16 @@ impl Features {
     // pub fn get_feature_for_entitlement(entitlement: &str) -> Option<&'static str> {
 
     // }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_id_name;
+
+    #[test]
+    fn an_app_id_always_has_a_name() {
+        assert_eq!(app_id_name("My App 2", "com.example.app"), "MyApp");
+        assert_eq!(app_id_name("微信", "com.example.app"), "comexampleapp");
+        assert_eq!(app_id_name("2048", "com.example.app"), "comexampleapp");
+    }
 }

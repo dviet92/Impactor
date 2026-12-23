@@ -61,12 +61,24 @@ impl MachO {
         F: FnMut(&MachOBinary<'_>) -> Result<Vec<u8>, Error>,
     {
         let macho_file = self.macho_file();
-        let mut builder = UniversalBinaryBuilder::default();
-        for binary in macho_file.iter_macho() {
-            builder.add_binary(&f(binary)?)?;
-        }
-        self.data.clear();
-        builder.write(&mut self.data)?;
+        let mut binaries = macho_file
+            .iter_macho()
+            .map(&mut f)
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        // A single binary is written as it is. The builder would put it in a
+        // universal file, moved a page down.
+        self.data = if binaries.len() == 1 {
+            binaries.remove(0)
+        } else {
+            let mut builder = UniversalBinaryBuilder::default();
+            for binary in &binaries {
+                builder.add_binary(binary)?;
+            }
+            let mut data = Vec::new();
+            builder.write(&mut data)?;
+            data
+        };
         fs::write(&self.path, &self.data).map_err(Error::io_at(&self.path))?;
         Ok(())
     }
@@ -195,8 +207,22 @@ impl<'a> MachOExt for MachOBinary<'a> {
         let sizeofcmds_offset = header_offset + 20;
         let ncmds_offset = header_offset + 16;
 
-        // Find the minimum non-zero file offset from segments
-        let min_fileoff = macho
+        // The load commands are followed by padding, then by the first section.
+        // Going by segments alone misses that one: `__TEXT` starts at 0, with
+        // the header itself, so the first offset found was that of the segment
+        // after it, and a command too long for the padding was written over the
+        // app's code.
+        let first_section = macho
+            .segments
+            .iter()
+            .filter_map(|segment| segment.sections().ok())
+            .flatten()
+            .map(|(section, _)| section.offset as u64)
+            .filter(|offset| *offset > 0)
+            .min();
+
+        // Without sections, the minimum non-zero file offset from segments
+        let first_segment = macho
             .load_commands
             .iter()
             .filter_map(|load_cmd| match &load_cmd.command {
@@ -208,21 +234,21 @@ impl<'a> MachOExt for MachOBinary<'a> {
                 }
                 _ => None,
             })
-            .min()
-            .unwrap_or(u64::MAX);
+            .min();
 
         // Calculate available space
         let load_commands_end = load_commands_offset + current_sizeofcmds as usize;
-        let data_start = if min_fileoff < u64::MAX {
-            min_fileoff as usize
-        } else {
-            data.len()
-        };
+        let data_start = first_section
+            .or(first_segment)
+            .map_or(data.len(), |offset| offset as usize);
 
         let available_space = data_start.saturating_sub(load_commands_end);
 
         if dylib_command_size > available_space {
-            return Err(Error::Parse);
+            return Err(Error::NoRoomForDylib {
+                needed: dylib_command_size,
+                available: available_space,
+            });
         }
 
         // Write the new load command into the available space (no splice needed!)
@@ -509,5 +535,43 @@ mod tests {
         }).collect();
         fs::remove_file(&path).ok();
         assert_eq!(binaries, vec![vec!["@rpath/1.dylib", "@rpath/Two.dylib"]; 2]);
+    }
+
+    /// An arm64 app whose code starts `room` bytes after the load commands.
+    fn app_with_room(room: usize) -> (Vec<u8>, usize) {
+        let mut data = MachOBuilder::new_aarch64(MH_EXECUTE).write_macho().unwrap();
+        let commands = u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize;
+        let code = 32 + commands + room;
+        // `offset` of __text: after the header, __PAGEZERO, the __TEXT command
+        // and the names, address and size of the section.
+        let field = 32 + 72 + 72 + 48;
+        data[field..field + 4].copy_from_slice(&(code as u32).to_le_bytes());
+        data[code..code + 64].fill(0xAA);
+        (data, code)
+    }
+
+    #[test]
+    fn a_tweak_is_never_written_over_the_code() {
+        // 24 bytes and the path, rounded up to a multiple of 8.
+        const DYLIB: &str = "@rpath/Tweak.dylib";
+        const NEEDED: usize = 48;
+        let path = std::env::temp_dir().join(format!("plume_macho_{}", uuid::Uuid::new_v4()));
+
+        let (app, code) = app_with_room(NEEDED);
+        fs::write(&path, &app).unwrap();
+        MachO::new(&path).unwrap().add_dylib(DYLIB).unwrap();
+        let saved = fs::read(&path).unwrap();
+        // Still a plain arm64 file, with everything where it was.
+        assert_eq!((saved.len(), &saved[..4]), (app.len(), &app[..4]));
+        assert_eq!(saved[code..], app[code..]);
+
+        let (app, _) = app_with_room(NEEDED - 8);
+        fs::write(&path, &app).unwrap();
+        assert!(matches!(
+            MachO::new(&path).unwrap().add_dylib(DYLIB),
+            Err(Error::NoRoomForDylib { needed: NEEDED, available: 40 })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), app);
+        fs::remove_file(&path).ok();
     }
 }

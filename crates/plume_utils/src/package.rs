@@ -7,6 +7,11 @@ use uuid::Uuid;
 use zip::ZipArchive;
 use zip::write::FileOptions;
 
+/// Files from this size are zipped with 64-bit sizes; without them writing one
+/// of 4 GB fails. A little less than that, as data that does not compress
+/// comes out larger than it went in.
+const ZIP64_FROM: u64 = zip::ZIP64_BYTES_THR - (1 << 20);
+
 #[derive(Debug, Clone)]
 pub struct Package {
     package_file: PathBuf,
@@ -488,8 +493,9 @@ impl Package {
                 }
 
                 if entry_path.is_file() {
-                    zip.start_file(&name, options.clone())?;
                     let mut f = fs::File::open(&entry_path)?;
+                    let large = f.metadata()?.len() >= ZIP64_FROM;
+                    zip.start_file(&name, options.clone().large_file(large))?;
                     std::io::copy(&mut f, zip)?;
                 } else if entry_path.is_dir() {
                     zip.add_directory(&name, options.clone())?;

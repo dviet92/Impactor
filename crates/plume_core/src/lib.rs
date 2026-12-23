@@ -50,6 +50,11 @@ pub enum Error {
     Bad2faCode,
     #[error("Failed to parse")]
     Parse, // TODO: better parsing errors
+    #[error(
+        "This app has no room left for another tweak: its executable has {available} bytes free \
+         where {needed} are needed. Install it without the tweak, or with fewer"
+    )]
+    NoRoomForDylib { needed: usize, available: usize },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     /// An I/O error that names the file it happened on.
