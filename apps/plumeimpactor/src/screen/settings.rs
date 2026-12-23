@@ -379,7 +379,7 @@ impl SettingsScreen {
                             status.push(' ');
                         }
                         let sharing = store.accounts_per_identity();
-                        if sharing > 1 {
+                        if sharing > 0 {
                             status.push_str(&t!(
                                 "settings_identity_group_shared",
                                 group = group + 1,

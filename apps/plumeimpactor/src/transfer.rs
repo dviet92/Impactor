@@ -65,6 +65,10 @@ pub struct Bundle {
     /// The `state.plist` files the accounts use, each once: accounts that
     /// share an identity go on sharing it.
     identities: Vec<String>,
+    /// Which of them Apple refused, so they stay out of use for sign-ins.
+    /// Missing in files from before that was recorded.
+    #[serde(default)]
+    refused: Vec<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -101,6 +105,7 @@ impl Bundle {
             format: FORMAT,
             accounts: Vec::new(),
             identities: Vec::new(),
+            refused: Vec::new(),
         };
         // The file each entry of `identities` was read from.
         let mut sources: Vec<PathBuf> = Vec::new();
@@ -122,8 +127,12 @@ impl Bundle {
                     bundle
                         .identities
                         .push(fs::read_to_string(&path).map_err(io_at(&path))?);
+                    let identity = sources.len();
+                    if path.parent().is_some_and(defaults::is_identity_refused) {
+                        bundle.refused.push(identity);
+                    }
                     sources.push(path);
-                    sources.len() - 1
+                    identity
                 }
             };
 
@@ -187,10 +196,11 @@ impl Bundle {
                         profile,
                         store.identity_for_new_sign_in(),
                     );
-                    write(
-                        &defaults::anisette_dir(data, profile, Some(group)).join("state.plist"),
-                        &self.identities[entry.identity],
-                    )?;
+                    let dir = defaults::anisette_dir(data, profile, Some(group));
+                    write(&dir.join("state.plist"), &self.identities[entry.identity])?;
+                    if self.refused.contains(&entry.identity) {
+                        defaults::mark_identity_refused(&dir).map_err(io_at(&dir))?;
+                    }
                     placed[entry.identity] = Some(group);
                     group
                 }
@@ -343,6 +353,10 @@ mod tests {
         old.identity(Some("mac"), Some(0), "old mac 0");
         old.identity(Some("mac"), None, "old mac machine");
         old.identity(None, None, "old original");
+        let refused = |computer: &Computer, group| {
+            defaults::anisette_dir(&computer.0, Some("mac"), group)
+        };
+        defaults::mark_identity_refused(&refused(&old, Some(0))).unwrap();
         add(&mut from, "numbered@x.com", "TEAM1", Some("mac"), Some(0));
         add(&mut from, "shared1@x.com", "TEAM2", Some("mac"), None);
         add(&mut from, "shared2@x.com", "TEAM3", Some("mac"), None);
@@ -385,6 +399,10 @@ mod tests {
         let group = |email: &str| to.get_account(email).unwrap().identity_group();
         assert_eq!(group("shared1@x.com"), group("shared2@x.com"));
         assert_ne!(group("shared1@x.com"), group("numbered@x.com"));
+
+        // One Apple refused is still out of use here, and only that one.
+        assert!(defaults::is_identity_refused(&refused(&new, group("numbered@x.com"))));
+        assert!(!defaults::is_identity_refused(&refused(&new, group("shared1@x.com"))));
 
         assert_eq!(
             to.get_account("numbered@x.com").unwrap().xcode_gs_token(),

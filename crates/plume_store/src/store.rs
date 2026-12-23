@@ -56,13 +56,13 @@ pub struct NetworkSettings {
     #[serde(default = "default_install_parallel")]
     pub install_parallel: u64,
     /// How many Apple IDs may sign in under one device identity within
-    /// [`IDENTITY_WINDOW_HOURS`]. 1 gives every sign-in an identity of its own.
+    /// [`IDENTITY_WINDOW_HOURS`]. 0 gives every sign-in a new identity.
     #[serde(default = "default_accounts_per_identity")]
     pub accounts_per_identity: u64,
 }
 
 fn default_accounts_per_identity() -> u64 {
-    1
+    0
 }
 
 fn default_bulk_gap_secs() -> u64 {
@@ -542,11 +542,11 @@ impl AccountStore {
     }
 
     /// How many Apple IDs may sign in under one identity a day, held to a sane
-    /// range however the file was edited.
+    /// range however the file was edited. 0: identities are not used again.
     pub fn accounts_per_identity(&self) -> usize {
         self.network
             .accounts_per_identity
-            .clamp(1, MAX_ACCOUNTS_PER_IDENTITY) as usize
+            .min(MAX_ACCOUNTS_PER_IDENTITY) as usize
     }
 
     /// How many stored accounts signed in under identity `group` of `profile`
@@ -576,17 +576,13 @@ impl AccountStore {
 
     /// The identities of `profile` already in use that `email` may sign in
     /// under as well, in the order to try them. None while every sign-in is to
-    /// get its own ([`NetworkSettings::accounts_per_identity`]).
+    /// get a new one ([`NetworkSettings::accounts_per_identity`]).
     ///
     /// The limit is a rate, not a total: what Apple watches is how many Apple
     /// IDs one device signs in in a short span, so an identity that was full
     /// yesterday takes accounts again today.
     pub fn identities_with_room(&self, profile: &str, email: &str, now: DateTime<Utc>) -> Vec<u32> {
         let size = self.accounts_per_identity();
-        if size <= 1 {
-            return Vec::new();
-        }
-
         let used: std::collections::BTreeSet<u32> = self
             .accounts
             .values()
@@ -2275,7 +2271,12 @@ mod tests {
         let tomorrow = now + Duration::hours(IDENTITY_WINDOW_HOURS);
         assert_eq!(store.identities_with_room("mac", "new@x.com", tomorrow), [1, 2, 3]);
 
-        // Back to 1: nobody is put on a shared one, whatever its age.
+        // One a day is still using them again, a day later.
+        store.network.accounts_per_identity = 1;
+        assert!(store.identities_with_room("mac", "new@x.com", almost).is_empty());
+        assert_eq!(store.identities_with_room("mac", "new@x.com", tomorrow), [1, 2, 3]);
+
+        // 0: always a new one, however long the others have been idle.
         store.network.accounts_per_identity = 0;
         assert!(store.identities_with_room("mac", "new@x.com", tomorrow).is_empty());
     }
@@ -2398,7 +2399,7 @@ mod tests {
         assert_eq!(store.network().bulk_gap_secs, DEFAULT_BULK_GAP_SECS);
         assert_eq!(store.network().install_parallel, DEFAULT_INSTALL_PARALLEL);
         assert_eq!(store.network().proxy_url, None);
-        assert_eq!(store.accounts_per_identity(), 1);
+        assert_eq!(store.accounts_per_identity(), 0);
 
         let mut store = AccountStore::default();
         store.network = NetworkSettings {

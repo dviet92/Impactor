@@ -28,15 +28,16 @@ pub const NOT_NOW: &str = "Could not sign in again for now";
 const PAUSE: Duration = Duration::from_secs(10 * 60);
 
 /// Apple's "possible environment mismatch": it does not know the machine the
-/// request came from. About one in three identities fresh from the Mac anisette
-/// server is like that (9 of 27 tried on 23 December 2026). Such an identity
-/// is still refused minutes later, while the next one usually works. Answered
-/// before the password is looked at, so it says nothing about the account.
+/// request came from. Many identities fresh from the Mac anisette server are
+/// like that: 9 of 27 on the morning of 23 December 2026, 9 of 13 later that
+/// day. Such an identity is still refused minutes later, while another one may
+/// work at once. Answered before the password is looked at, so it says nothing
+/// about the account.
 const UNKNOWN_MACHINE: i64 = -29004;
 
 /// How many identities one sign-in goes through before giving up, shared ones
 /// included.
-const IDENTITY_ATTEMPTS: usize = 5;
+const IDENTITY_ATTEMPTS: usize = 10;
 
 /// Set when an account was changed on disk behind the window's back.
 static STORE_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -78,9 +79,12 @@ fn store_path() -> PathBuf {
 }
 
 /// The device identity `email` signs in under through `profile`: one other
-/// accounts use, if the settings let it join them and Apple has not `refused`
-/// it just now, or else a new one, held by no stored account and not yet on
-/// disk. A store that cannot be read leaves only that last check.
+/// accounts use, if the settings let it join them and Apple has never refused
+/// it, or else a new one, held by no stored account and not yet on disk. A
+/// store that cannot be read leaves only that last check.
+///
+/// `refused` are the ones turned away during this sign-in, in case marking
+/// them on disk failed.
 fn identity_for_sign_in(profile: &str, email: &str, refused: &[u32]) -> u32 {
     match AccountStore::load_sync(&Some(store_path())) {
         Ok(store) => pick_identity(&store, &defaults::get_data_path(), profile, email, refused),
@@ -104,12 +108,12 @@ fn pick_identity(
         .identities_with_room(profile, email, chrono::Utc::now())
         .into_iter()
         .find(|identity| {
+            let dir = defaults::anisette_dir(data, Some(profile), Some(*identity));
             // One whose files are gone would be created anew under the old
             // number, as a device its other accounts never signed in on.
             !refused.contains(identity)
-                && defaults::anisette_dir(data, Some(profile), Some(*identity))
-                    .join("state.plist")
-                    .exists()
+                && !defaults::is_identity_refused(&dir)
+                && dir.join("state.plist").exists()
         })
         .unwrap_or_else(|| {
             defaults::unused_identity_in(data, Some(profile), store.identity_for_new_sign_in())
@@ -147,8 +151,18 @@ pub async fn sign_in(
             },
             defaults::anisette_config_for(Some(profile), Some(identity)),
         )
-        .await?;
-        Ok((identity, session))
+        .await;
+        if matches!(session, Err(Error::AuthSrpWithMessage(UNKNOWN_MACHINE, _))) {
+            let dir = defaults::anisette_dir(
+                &defaults::get_data_path(),
+                Some(profile),
+                Some(identity),
+            );
+            if let Err(err) = defaults::mark_identity_refused(&dir) {
+                log::warn!("[login] could not mark identity {identity} as refused: {err}");
+            }
+        }
+        Ok((identity, session?))
     })
     .await?;
 
@@ -562,6 +576,11 @@ mod tests {
         assert_eq!(pick(&[]), 1);
         // 2 is on disk but nobody's: a sign-in that failed left it.
         assert_eq!(pick(&[1]), 3);
+
+        // The next sign-in, or the program started again, still knows.
+        let dir = defaults::anisette_dir(&data, Some("mac"), Some(1));
+        defaults::mark_identity_refused(&dir).unwrap();
+        assert_eq!(pick(&[]), 3);
 
         std::fs::remove_dir_all(&data).ok();
     }

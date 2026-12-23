@@ -142,6 +142,21 @@ pub fn unused_identity_in(data: &Path, profile: Option<&str>, from: u32) -> u32 
     identity
 }
 
+/// The file that marks an identity Apple does not know (-29004), next to its
+/// `state.plist`. On disk rather than in the account store because most such
+/// identities belong to no account.
+const REFUSED_MARK: &str = "refused";
+
+/// Puts the identity in `dir` out of use for sign-ins, for good. Accounts
+/// already on it go on signing with it.
+pub fn mark_identity_refused(dir: &Path) -> std::io::Result<()> {
+    fs::write(dir.join(REFUSED_MARK), "")
+}
+
+pub fn is_identity_refused(dir: &Path) -> bool {
+    dir.join(REFUSED_MARK).exists()
+}
+
 /// The anisette configuration an account signs through.
 pub fn anisette_config(account: &plume_store::GsaAccount) -> plume_core::AnisetteConfiguration {
     anisette_config_for(account.anisette_profile(), account.identity_group())
