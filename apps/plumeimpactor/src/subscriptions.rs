@@ -312,35 +312,29 @@ fn is_account_full_error(message: &str) -> bool {
     capped && subject
 }
 
-/// Recognises a stored Apple session that Apple no longer accepts.
-///
-/// The tokens kept for an account do expire, and once they do every call fails
-/// with developer API error 1100 until the account is signed in again. Nothing
-/// here can repair that -- the password is not stored -- so the account is out
-/// of action for this run.
-fn is_session_expired_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-
-    message.contains("session has expired")
-        || message.contains("please log in")
-        || message.contains("error 1100")
-}
-
 /// Why an Apple ID could not be used, when that is something another ID can fix.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AccountProblem {
     /// At its weekly device or App ID cap.
     Full,
-    /// Signed-in session no longer valid; needs the password again.
+    /// Signed-in session no longer valid, and it could not be signed in again
+    /// without the user.
     SessionExpired,
+    /// Session no longer valid, and signing in again did not work this time.
+    /// Skipped for this run only.
+    SignInLater,
 }
 
 impl AccountProblem {
     fn detect(message: &str) -> Option<Self> {
-        if is_account_full_error(message) {
-            Some(Self::Full)
-        } else if is_session_expired_error(message) {
+        // Sign-in first: its reasons come from Apple too, and may mention a
+        // limit or a device.
+        if message.starts_with(crate::sign_in::NOT_NOW) {
+            Some(Self::SignInLater)
+        } else if crate::sign_in::is_session_expired_error(message) {
             Some(Self::SessionExpired)
+        } else if is_account_full_error(message) {
+            Some(Self::Full)
         } else {
             None
         }
@@ -352,6 +346,14 @@ impl AccountProblem {
 fn retire_until_sign_in(store: &mut plume_store::AccountStore, email: &str) {
     if let Err(e) = store.mark_sign_in_needed_sync(email) {
         log::warn!("Failed to save that {email} needs signing in again: {e}");
+    }
+}
+
+/// Brings the run's own copy of the store up to date with an account that was
+/// signed in again; the one on disk already is.
+fn keep_renewed(store: &mut plume_store::AccountStore, renewed: &plume_store::GsaAccount) {
+    if let Err(e) = store.renew_session_sync(renewed) {
+        log::warn!("Failed to save the new session: {e}");
     }
 }
 
@@ -811,6 +813,9 @@ async fn run_install_batch_serial(
                 AccountProblem::SessionExpired => {
                     format!("{email} needs signing in again, trying another Apple ID...")
                 }
+                AccountProblem::SignInLater => {
+                    format!("{email} could not be signed in now, trying another Apple ID...")
+                }
             };
 
             if let Some(lane) = lane {
@@ -1223,6 +1228,9 @@ async fn run_install_batch_grouped(
                         AccountProblem::SessionExpired => format!(
                             "{email} needs signing in again, moving its devices to another Apple ID"
                         ),
+                        AccountProblem::SignInLater => format!(
+                            "{email} could not be signed in now, moving its devices to another Apple ID"
+                        ),
                     };
                     lanes::close(lane, false, message.clone());
                     for device in &group {
@@ -1332,7 +1340,7 @@ async fn install_group(
     store: &tokio::sync::Mutex<plume_store::AccountStore>,
     progress: &GroupProgress,
 ) -> Result<Vec<(String, Result<(), String>)>, String> {
-    use plume_core::{CertificateIdentity, developer::DeveloperSession};
+    use plume_core::CertificateIdentity;
     use plume_utils::{Signer, SignerMode};
 
     let mut options = options.clone();
@@ -1357,15 +1365,14 @@ async fn install_group(
             let identity_lock = identity_group_lock(account.identity_group());
             let identity_turn = identity_lock.lock().await;
 
-            let session = DeveloperSession::new(
-                account.adsid().clone(),
-                account.xcode_gs_token().clone(),
-                crate::defaults::anisette_config(account),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-
-            let teams_response = session.qh_list_teams().await.map_err(|e| e.to_string())?;
+            let opened = crate::sign_in::open_session(account, |message| {
+                progress.send(message, 0.02);
+            })
+            .await?;
+            if let Some(renewed) = &opened.renewed {
+                keep_renewed(&mut *store.lock().await, renewed);
+            }
+            let (session, teams_response) = (opened.session, opened.teams);
             drop(identity_turn);
 
             if teams_response.teams.is_empty() {
@@ -1690,7 +1697,7 @@ pub(crate) async fn run_installation(
     mut store: Option<&mut plume_store::AccountStore>,
     tx: &std::sync::mpsc::Sender<(String, i32)>,
 ) -> Result<(), String> {
-    use plume_core::{CertificateIdentity, developer::DeveloperSession};
+    use plume_core::CertificateIdentity;
     use plume_utils::{Signer, SignerInstallMode, SignerMode};
 
     let package_file: Bundle;
@@ -1709,15 +1716,12 @@ pub(crate) async fn run_installation(
 
             send("Ensuring account is valid...".to_string(), 20);
 
-            let session = DeveloperSession::new(
-                account.adsid().clone(),
-                account.xcode_gs_token().clone(),
-                crate::defaults::anisette_config(account),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-
-            let teams_response = session.qh_list_teams().await.map_err(|e| e.to_string())?;
+            let opened =
+                crate::sign_in::open_session(account, |message| send(message, 20)).await?;
+            if let (Some(renewed), Some(store)) = (&opened.renewed, store.as_deref_mut()) {
+                keep_renewed(store, renewed);
+            }
+            let (session, teams_response) = (opened.session, opened.teams);
 
             if teams_response.teams.is_empty() {
                 return Err("No teams available for this account".to_string());
@@ -1923,17 +1927,10 @@ pub(crate) async fn run_installation(
 
 #[allow(dead_code)]
 pub(crate) async fn export_certificate(account: plume_store::GsaAccount) -> Result<(), String> {
-    use plume_core::{CertificateIdentity, developer::DeveloperSession};
+    use plume_core::CertificateIdentity;
 
-    let session = DeveloperSession::new(
-        account.adsid().clone(),
-        account.xcode_gs_token().clone(),
-        crate::defaults::anisette_config(&account),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let teams_response = session.qh_list_teams().await.map_err(|e| e.to_string())?;
+    let opened = crate::sign_in::open_session(&account, |_| {}).await?;
+    let (session, teams_response) = (opened.session, opened.teams);
 
     if teams_response.teams.is_empty() {
         return Err("No teams available for this account".to_string());
@@ -1999,17 +1996,7 @@ pub(crate) async fn export_certificate(account: plume_store::GsaAccount) -> Resu
 pub(crate) async fn fetch_teams(
     account: &plume_store::GsaAccount,
 ) -> Result<Vec<crate::screen::settings::Team>, String> {
-    use plume_core::developer::DeveloperSession;
-
-    let session = DeveloperSession::new(
-        account.adsid().clone(),
-        account.xcode_gs_token().clone(),
-        crate::defaults::anisette_config(&account),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let teams_response = session.qh_list_teams().await.map_err(|e| e.to_string())?;
+    let teams_response = crate::sign_in::open_session(account, |_| {}).await?.teams;
 
     Ok(teams_response
         .teams

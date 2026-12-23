@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct GsaAccount {
     email: String,
     first_name: String,
@@ -50,6 +50,27 @@ pub struct GsaAccount {
     /// starts without it.
     #[serde(default)]
     sign_in_needed: bool,
+    /// The password the account last signed in with, so it can be signed in
+    /// again without asking. Plain text, by the owner's choice. `None` for an
+    /// account signed in before this was kept.
+    #[serde(default)]
+    password: Option<String>,
+    /// Apple asked for a verification code at the last sign-in, so signing in
+    /// again takes a person, password or not.
+    #[serde(default)]
+    two_factor: bool,
+}
+
+impl std::fmt::Debug for GsaAccount {
+    /// Hand written so the password and token can never end up in a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GsaAccount")
+            .field("team_id", &self.team_id)
+            .field("identity_group", &self.identity_group)
+            .field("sign_in_needed", &self.sign_in_needed)
+            .field("two_factor", &self.two_factor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GsaAccount {
@@ -71,6 +92,8 @@ impl GsaAccount {
             last_install_at: None,
             anisette_profile: None,
             sign_in_needed: false,
+            password: None,
+            two_factor: false,
         }
     }
     pub fn email(&self) -> &String {
@@ -120,6 +143,34 @@ impl GsaAccount {
     }
     pub fn set_sign_in_needed(&mut self, needed: bool) {
         self.sign_in_needed = needed;
+    }
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+    pub fn set_password(&mut self, password: Option<String>) {
+        self.password = password;
+    }
+    pub fn two_factor(&self) -> bool {
+        self.two_factor
+    }
+    pub fn set_two_factor(&mut self, two_factor: bool) {
+        self.two_factor = two_factor;
+    }
+
+    /// Takes over the session of `fresh`, the same account signed in again,
+    /// and nothing else: unlike a sign-in by hand this does not make the
+    /// account count as newly added, and the team chosen for it stays.
+    pub fn renew_session(&mut self, fresh: &GsaAccount) {
+        self.adsid = fresh.adsid.clone();
+        self.xcode_gs_token = fresh.xcode_gs_token.clone();
+        self.identity_group = fresh.identity_group;
+        self.anisette_profile = fresh.anisette_profile.clone();
+        self.password = fresh.password.clone();
+        self.two_factor = fresh.two_factor;
+        self.sign_in_needed = false;
+        if self.team_id.is_empty() {
+            self.team_id = fresh.team_id.clone();
+        }
     }
 }
 

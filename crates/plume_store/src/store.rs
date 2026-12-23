@@ -645,6 +645,21 @@ impl AccountStore {
         self.save_sync()
     }
 
+    /// Gives a stored account the session of `fresh`, itself signed in again
+    /// ([`GsaAccount::renew_session`]). An account removed in the meantime
+    /// stays removed.
+    pub fn renew_session_sync(&mut self, fresh: &GsaAccount) -> Result<(), Error> {
+        let Some(account) = self
+            .stored_email(fresh.email())
+            .and_then(|email| self.accounts.get_mut(&email))
+        else {
+            return Ok(());
+        };
+
+        account.renew_session(fresh);
+        self.save_sync()
+    }
+
     /// How many accounts are out of use until they are signed in again.
     pub fn accounts_needing_sign_in(&self) -> usize {
         self.accounts
@@ -1723,6 +1738,50 @@ mod tests {
         assert_eq!(store.accounts_needing_sign_in(), 0);
         assert!(store.emails_needing_sign_in().is_empty());
         assert_eq!(picked(&store, "d0").as_deref(), Some("A@X.com"));
+    }
+
+    #[test]
+    fn a_renewed_session_changes_nothing_else_about_the_account() {
+        let now = Utc::now();
+        let added = now - Duration::days(30);
+        let mut store = AccountStore::default();
+        store.insert_account(account_added_at("a@x.com", added));
+        store.insert_account(account("b@x.com"));
+        store.selected_account = Some("b@x.com".to_string());
+        store.update_account_team_sync("a@x.com", "CHOSEN".to_string()).unwrap();
+        store.record_device_account_at_sync("d0", "a@x.com", now).unwrap();
+        store.mark_sign_in_needed_sync("a@x.com").unwrap();
+
+        let mut fresh = GsaAccount::new(
+            "A@x.com".to_string(),
+            "Test".to_string(),
+            "adsid".to_string(),
+            "new token".to_string(),
+            "FIRST".to_string(),
+        );
+        fresh.set_identity_group(Some(7));
+        fresh.set_password(Some("secret".to_string()));
+        store.renew_session_sync(&fresh).unwrap();
+
+        let renewed = store.get_account("a@x.com").unwrap();
+        assert_eq!(renewed.xcode_gs_token(), "new token");
+        assert_eq!(renewed.identity_group(), Some(7));
+        assert_eq!(renewed.password(), Some("secret"));
+        assert!(!renewed.sign_in_needed());
+        assert_eq!(renewed.team_id(), "CHOSEN");
+        assert_eq!(renewed.added_at(), Some(added));
+        assert!(renewed.last_install_at().is_some());
+        assert_eq!(store.accounts().len(), 2);
+        assert_eq!(store.selected_account().unwrap().email(), "b@x.com");
+        assert_eq!(store.device_account_email("d0"), Some("a@x.com"));
+
+        // Never in a log, however the store is printed.
+        let printed = format!("{store:?}");
+        assert!(!printed.contains("secret") && !printed.contains("new token"), "{printed}");
+
+        store.accounts_remove_sync("a@x.com").unwrap();
+        store.renew_session_sync(&fresh).unwrap();
+        assert!(store.get_account("a@x.com").is_none());
     }
 
     #[test]

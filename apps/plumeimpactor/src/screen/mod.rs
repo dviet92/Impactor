@@ -406,6 +406,12 @@ impl Impactor {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // A session renewed on another thread is only on disk so far; saving
+        // the copy held here would put the dead one back.
+        if crate::sign_in::take_store_changed() {
+            self.account_store = Some(Self::init_account_store_sync());
+        }
+
         match message {
             Message::ComboBoxSelected(value) => {
                 self.selected_device = self
@@ -713,7 +719,7 @@ impl Impactor {
                                                     .min(BULK_LOGIN_GAP_MAX);
                                                 log::warn!(
                                                     "bulk add: rate limited on {}; gap now {}s, account re-queued",
-                                                    login_window::redact_email(&email),
+                                                    crate::sign_in::redact_email(&email),
                                                     queue.gap.as_secs()
                                                 );
                                                 queue.requeued.insert(email);

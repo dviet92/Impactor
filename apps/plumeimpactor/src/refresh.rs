@@ -171,18 +171,8 @@ impl RefreshDaemon {
             .get_account(&refresh_device.account)
             .ok_or_else(|| format!("Account {} not found", refresh_device.account))?;
 
-        let session = DeveloperSession::new(
-            account.adsid().clone(),
-            account.xcode_gs_token().clone(),
-            crate::defaults::anisette_config(&account),
-        )
-        .await
-        .map_err(|e| format!("Failed to create session: {}", e))?;
-
-        let teams_response = session
-            .qh_list_teams()
-            .await
-            .map_err(|e| format!("Failed to list teams: {}", e))?;
+        let opened = crate::sign_in::open_session(account, |_| {}).await?;
+        let (session, teams_response) = (opened.session, opened.teams);
 
         if teams_response.teams.is_empty() {
             return Err("No teams available for this account".to_string());
@@ -236,8 +226,7 @@ impl RefreshDaemon {
                 .await?;
         }
 
-        self.update_refresh_schedule(store, refresh_device, app)
-            .await?;
+        self.update_refresh_schedule(refresh_device, app).await?;
 
         log::info!("Successfully refreshed app at {:?}", app.path);
 
@@ -348,7 +337,6 @@ impl RefreshDaemon {
 
     async fn update_refresh_schedule(
         &self,
-        store: &AccountStore,
         refresh_device: &RefreshDevice,
         app: &plume_store::RefreshApp,
     ) -> Result<(), String> {
@@ -367,7 +355,10 @@ impl RefreshDaemon {
             .unwrap_or_else(|_| Utc::now() + chrono::Duration::days(4));
         let scheduled_refresh = scheduled_refresh - chrono::Duration::days(3);
 
-        let mut store = store.clone();
+        // Read again rather than writing back the copy this refresh started
+        // from, which would undo a session renewed since.
+        let mut store = AccountStore::load_sync(&Some(self.store_path.clone()))
+            .map_err(|e| format!("Failed to load account store: {}", e))?;
         let mut updated_device = refresh_device.clone();
 
         if let Some(existing_app) = updated_device.apps.iter_mut().find(|a| a.path == app.path) {

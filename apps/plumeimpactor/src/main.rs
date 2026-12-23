@@ -14,6 +14,7 @@ mod macos_app;
 mod refresh;
 mod relaunch;
 mod screen;
+mod sign_in;
 mod startup;
 mod subscriptions;
 mod transfer;

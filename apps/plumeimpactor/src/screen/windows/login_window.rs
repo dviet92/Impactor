@@ -2,7 +2,6 @@ use iced::futures::SinkExt;
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Element, Fill, Task, window};
 use plume_core::auth::{TwoFactorAction, TwoFactorMethod, TwoFactorRequest};
-use plume_core::auth::Account;
 use plume_store::{AccountStore, GsaAccount};
 use rust_i18n::t;
 use std::sync::mpsc as std_mpsc;
@@ -42,21 +41,6 @@ pub struct LoginWindow {
     /// Position in a bulk add run, as (index, total). Only used for the header,
     /// so the user can tell which account of the list is being asked about.
     queue_position: Option<(usize, usize)>,
-}
-
-/// `ab…@domain` -- enough to tell accounts apart in a log, not enough to
-/// identify one.
-pub(crate) fn redact_email(email: &str) -> String {
-    match email.split_once('@') {
-        Some((local, domain)) => {
-            let keep: String = local.chars().take(2).collect();
-            format!("{keep}…@{domain}")
-        }
-        None => {
-            let keep: String = email.chars().take(2).collect();
-            format!("{keep}…")
-        }
-    }
 }
 
 impl LoginWindow {
@@ -417,22 +401,6 @@ impl LoginWindow {
         container(content).padding(20).into()
     }
 
-    /// The device identity a sign-in through `profile` uses: one of its own,
-    /// held by no stored account and not yet on disk. A store that cannot be
-    /// read only loses the first half of that check.
-    fn identity_for_sign_in(rt: &tokio::runtime::Runtime, profile: &str) -> u32 {
-        let path = crate::defaults::get_data_path().join("accounts.json");
-
-        let from = match rt.block_on(AccountStore::load(&Some(path))) {
-            Ok(store) => store.identity_for_new_sign_in(),
-            Err(err) => {
-                log::warn!("[login] could not read account store ({err}); picking an identity from disk alone");
-                0
-            }
-        };
-        crate::defaults::unused_identity(profile, from)
-    }
-
     /// Pulls a readable message out of whatever a panic carried.
     fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         let detail = payload
@@ -453,7 +421,6 @@ impl LoginWindow {
             10,
             move |mut output: futures::channel::mpsc::Sender<Message>| async move {
                 let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
-                let email_clone = email.clone();
 
                 let worker = std::thread::spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread()
@@ -461,31 +428,9 @@ impl LoginWindow {
                         .build()
                         .unwrap();
 
-                    // Every sign-in, new or repeated, goes through the current
-                    // sign-in anisette profile (see SIGN_IN_ANISETTE_PROFILE).
-                    // The account is tagged with it below so later signing
-                    // uses the same identity.
-                    let anisette_profile = crate::defaults::SIGN_IN_ANISETTE_PROFILE;
-
-                    // Which device identity to sign in under: a fresh one for
-                    // every sign-in. Decided here, before the request, and
-                    // written onto the account after: Apple binds the tokens
-                    // to the fingerprint that asked, so signing later with a
-                    // different one gets them rejected.
-                    let identity = Self::identity_for_sign_in(&rt, anisette_profile);
-                    log::info!(
-                        "[login] identity for {}: {anisette_profile} group {identity}",
-                        redact_email(&email_clone)
-                    );
-                    let identity_group = Some(identity);
-
-                    let anisette_config = crate::defaults::anisette_config_for(
-                        Some(anisette_profile),
-                        identity_group,
-                    );
-
-                    let account_result = rt.block_on(Account::login(
-                        || Ok((email_clone.clone(), password.clone())),
+                    let result = rt.block_on(crate::sign_in::sign_in(
+                        email.clone(),
+                        password,
                         |request: TwoFactorRequest| {
                             let phones = request
                                 .trusted_phone_numbers
@@ -500,23 +445,10 @@ impl LoginWindow {
                                 Err(_) => Err("Two-factor authentication cancelled".to_string()),
                             }
                         },
-                        anisette_config,
                     ));
 
-                    let final_msg = match account_result {
-                        Ok(account) => {
-                            match rt.block_on(plume_store::account_from_session(
-                                email_clone.clone(),
-                                account,
-                            )) {
-                                Ok(mut gsa) => {
-                                    gsa.set_identity_group(identity_group);
-                                    gsa.set_anisette_profile(Some(anisette_profile.to_string()));
-                                    Message::LoginSuccess(gsa)
-                                }
-                                Err(e) => Message::LoginFailed(e.to_string()),
-                            }
-                        }
+                    let final_msg = match result {
+                        Ok(account) => Message::LoginSuccess(account),
                         Err(e) => Message::LoginFailed(e.to_string()),
                     };
                     let _ = bridge_tx.send(final_msg);
