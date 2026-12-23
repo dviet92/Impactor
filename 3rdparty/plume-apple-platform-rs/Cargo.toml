@@ -1,0 +1,10 @@
+[workspace]
+members = [
+    'app-store-connect',
+    'apple-bundles',
+    'apple-codesign',
+    'apple-flat-package',
+    'apple-xar',
+    'cpio-archive',
+]
+resolver = "2"

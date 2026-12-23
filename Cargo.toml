@@ -10,6 +10,7 @@ members = [
     "crates/plume_store",
     "crates/plume_utils",
 ]
+exclude = ["3rdparty/plume-apple-platform-rs"]
 default-members = ["apps/plumeimpactor"]
 
 [workspace.package]

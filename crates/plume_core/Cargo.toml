@@ -38,7 +38,7 @@ rcgen = "0.12"
 sha1 = "0.10"             # p12
 p12-keystore = "0.2"      # p12 crate only supports legacy PKCS#12
 # Forks
-apple-codesign = { git = "https://github.com/PlumeImpactor/plume-apple-platform-rs", rev = "428b42f", package = "apple-codesign", default-features = false }
+apple-codesign = { path = "../../3rdparty/plume-apple-platform-rs/apple-codesign", package = "apple-codesign", default-features = false }
 omnisette = { path = "../../3rdparty/omnisette", features = [
     "remote-anisette-v3",
 ] }

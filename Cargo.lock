@@ -221,7 +221,6 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 [[package]]
 name = "apple-bundles"
 version = "0.21.0"
-source = "git+https://github.com/PlumeImpactor/plume-apple-platform-rs?rev=428b42f#428b42f059bbf0b17104f9ad448b5dab3ef79f53"
 dependencies = [
  "anyhow",
  "plist",
@@ -232,7 +231,6 @@ dependencies = [
 [[package]]
 name = "apple-codesign"
 version = "0.29.0"
-source = "git+https://github.com/PlumeImpactor/plume-apple-platform-rs?rev=428b42f#428b42f059bbf0b17104f9ad448b5dab3ef79f53"
 dependencies = [
  "anyhow",
  "apple-bundles",
@@ -310,7 +308,6 @@ dependencies = [
 [[package]]
 name = "apple-flat-package"
 version = "0.20.0"
-source = "git+https://github.com/PlumeImpactor/plume-apple-platform-rs?rev=428b42f#428b42f059bbf0b17104f9ad448b5dab3ef79f53"
 dependencies = [
  "apple-xar",
  "cpio-archive",
@@ -324,7 +321,6 @@ dependencies = [
 [[package]]
 name = "apple-xar"
 version = "0.20.0"
-source = "git+https://github.com/PlumeImpactor/plume-apple-platform-rs?rev=428b42f#428b42f059bbf0b17104f9ad448b5dab3ef79f53"
 dependencies = [
  "base64 0.22.1",
  "bcder",
@@ -1558,7 +1554,6 @@ dependencies = [
 [[package]]
 name = "cpio-archive"
 version = "0.10.0"
-source = "git+https://github.com/PlumeImpactor/plume-apple-platform-rs?rev=428b42f#428b42f059bbf0b17104f9ad448b5dab3ef79f53"
 dependencies = [
  "chrono",
  "is_executable",
