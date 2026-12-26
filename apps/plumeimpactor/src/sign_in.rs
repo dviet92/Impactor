@@ -36,8 +36,10 @@ const PAUSE: Duration = Duration::from_secs(10 * 60);
 const UNKNOWN_MACHINE: i64 = -29004;
 
 /// How many identities one sign-in goes through before giving up, shared ones
-/// included.
-const IDENTITY_ATTEMPTS: usize = 10;
+/// included. Since the end of December 2026 Apple takes about one new identity
+/// in nine; at some five seconds each this finds one 97 times in 100, mostly
+/// within a minute.
+const IDENTITY_ATTEMPTS: usize = 30;
 
 /// Set when an account was changed on disk behind the window's back.
 static STORE_CHANGED: AtomicBool = AtomicBool::new(false);

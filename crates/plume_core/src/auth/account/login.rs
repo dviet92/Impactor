@@ -46,6 +46,10 @@ macro_rules! plist_get_string {
     }};
 }
 
+/// The app a sign-in says it comes from. Any name does, and this is our own.
+const CLIENT_APP_NAME: &str = "Impactor";
+const CLIENT_BUNDLE_ID: &str = "dev.impactor.plumeimpactor";
+
 /// `dviet40@icloud.com` -> `dv***@icloud.com`, so a log can be shared without
 /// handing over the account name.
 fn redact_email(email: &str) -> String {
@@ -398,6 +402,17 @@ impl Account {
         gsa_headers.insert(
             "X-MMe-Client-Info",
             HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
+        );
+        // Since 25 December 2026 Apple answers a sign-in that does not say which
+        // app it comes from with -20970, "Your account information was entered
+        // incorrectly", without looking at the account or the password.
+        gsa_headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static(CLIENT_APP_NAME),
+        );
+        gsa_headers.insert(
+            "X-Apple-I-Client-Bundle-Id",
+            HeaderValue::from_static(CLIENT_BUNDLE_ID),
         );
 
         // What this attempt presents to Apple. The user agent is the field Apple
