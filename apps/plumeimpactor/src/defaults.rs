@@ -142,6 +142,11 @@ pub fn unused_identity_in(data: &Path, profile: Option<&str>, from: u32) -> u32 
     identity
 }
 
+/// Where the log goes; see `init_logging` in `main.rs`.
+pub fn log_path() -> PathBuf {
+    get_data_path().join("impactor.log")
+}
+
 /// The file that marks an identity Apple does not know (-29004), next to its
 /// `state.plist`. On disk rather than in the account store because most such
 /// identities belong to no account.

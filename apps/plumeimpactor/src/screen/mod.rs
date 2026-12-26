@@ -70,6 +70,7 @@ pub enum Message {
     RelaunchRequested,
     ShowWindow,
     HideWindow,
+    ShowLog,
     Quit,
 
     // Login window
@@ -1425,6 +1426,12 @@ impl Impactor {
             }
             Message::Transfer(msg) => self.update_transfer(msg).map(Message::Transfer),
             Message::Update(msg) => self.update_program(msg),
+            Message::ShowLog => {
+                if let Err(err) = crate::log_window::open(&defaults::log_path()) {
+                    log::error!("Could not open the log window: {err}");
+                }
+                Task::none()
+            }
             Message::BulkAddShow => {
                 self.bulk_add = Some(BulkAddPrompt::default());
                 Task::none()
@@ -1756,6 +1763,12 @@ impl Impactor {
                 .on_press(Message::NavigateToScreen(ImpactorScreenType::Settings))
         };
 
+        let log_button = cfg!(windows).then(|| {
+            button(text(rust_i18n::t!("show_log")))
+                .style(appearance::s_button)
+                .on_press(Message::ShowLog)
+        });
+
         container(
             row![
                 // The label carries name, OS version and UDID now, which does not
@@ -1769,6 +1782,7 @@ impl Impactor {
                 .style(appearance::s_pick_list)
                 .placeholder(placeholder_str)
                 .width(Fill),
+                log_button,
                 right_button
             ]
             .align_y(iced::Alignment::Center)

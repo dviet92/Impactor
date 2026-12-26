@@ -10,6 +10,7 @@ use single_instance::SingleInstance;
 mod appearance;
 mod certificate_reset;
 mod defaults;
+mod log_window;
 mod macos_app;
 mod refresh;
 mod relaunch;
@@ -138,7 +139,7 @@ fn init_logging() {
     let mut builder = env_logger::Builder::from_env(env);
     builder.format_timestamp_secs();
 
-    let path = defaults::get_data_path().join("impactor.log");
+    let path = defaults::log_path();
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
