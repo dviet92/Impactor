@@ -95,13 +95,25 @@ pub struct AnisetteState {
         deserialize_with = "bin_deserialize_opt"
     )]
     adi_pb: Option<Vec<u8>>,
+    /// The serial number the identity was provisioned with, sent along with
+    /// every request made as it. None for one made before there was any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serial: Option<String>,
 }
+
+/// The Mac serial number new identities are provisioned with.
+///
+/// Apple refuses nearly every identity provisioned without one at its first
+/// sign-in (-29004, "possible environment mismatch"), since December 2026. This
+/// is the placeholder iloader, SideInstaller and others use, no real Mac's.
+const SERIAL: &str = "C02000000000";
 
 impl Default for AnisetteState {
     fn default() -> Self {
         AnisetteState {
             keychain_identifier: rand::random::<[u8; 16]>(),
             adi_pb: None,
+            serial: None,
         }
     }
 }
@@ -373,7 +385,7 @@ impl AnisetteClient {
     fn apple_headers(&self, state: &AnisetteState, client_info: &str) -> Vec<(&'static str, String)> {
         let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 
-        vec![
+        let mut headers = vec![
             ("X-Mme-Client-Info", client_info.to_string()),
             ("User-Agent", self.client_info.user_agent.clone()),
             ("Content-Type", "text/x-xml-plist".to_string()),
@@ -382,7 +394,11 @@ impl AnisetteClient {
             ("X-Apple-I-Client-Time", dt.format("%+").to_string()),
             ("X-Apple-I-TimeZone", "UTC".to_string()),
             ("X-Apple-Locale", "en_US".to_string()),
-        ]
+        ];
+        if let Some(serial) = &state.serial {
+            headers.push(("X-Apple-I-SRL-NO", serial.clone()));
+        }
+        headers
     }
 
     /// The `midStartProvisioning` / `midFinishProvisioning` URLs, from
@@ -518,6 +534,7 @@ impl AnisetteClient {
 
     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
         debug!("Provisioning Anisette");
+        state.serial = Some(SERIAL.to_string());
         let started = Instant::now();
         let urls = self.provisioning_urls(state).await?;
         let start_provisioning_url = urls.start.as_str();
@@ -809,7 +826,43 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
                 }
             }
         };
-        Ok(data.get_headers(self.serial.clone()))
+        let serial = state.serial.clone().unwrap_or_else(|| self.serial.clone());
+        Ok(data.get_headers(serial))
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::*;
+
+    #[test]
+    fn an_identity_keeps_the_serial_it_was_provisioned_with() {
+        let client = AnisetteClient {
+            client_info: AnisetteClientInfo {
+                client_info: String::new(),
+                user_agent: String::new(),
+            },
+            url: String::new(),
+            http: Client::new(),
+        };
+        let serial_sent = |state: &AnisetteState| {
+            client
+                .apple_headers(state, "")
+                .into_iter()
+                .find(|(name, _)| *name == "X-Apple-I-SRL-NO")
+                .map(|(_, serial)| serial)
+        };
+        let saved = |state: &AnisetteState| -> AnisetteState {
+            plist::from_bytes(&plist_to_buf(state).unwrap()).unwrap()
+        };
+
+        let mut state = AnisetteState::new();
+        state.adi_pb = Some(vec![1]);
+        // Made before there was one: accounts go on signing in as it was.
+        assert_eq!(serial_sent(&saved(&state)), None);
+
+        state.serial = Some(SERIAL.to_string());
+        assert_eq!(serial_sent(&saved(&state)).as_deref(), Some(SERIAL));
     }
 }
 
