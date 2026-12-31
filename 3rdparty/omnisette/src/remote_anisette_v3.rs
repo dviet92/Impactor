@@ -96,7 +96,8 @@ pub struct AnisetteState {
     )]
     adi_pb: Option<Vec<u8>>,
     /// The serial number the identity was provisioned with, sent along with
-    /// every request made as it. None for one made before there was any.
+    /// every request made as it. None for one made before there was any. The app
+    /// looks for this key by name (`identity_has_serial`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     serial: Option<String>,
 }

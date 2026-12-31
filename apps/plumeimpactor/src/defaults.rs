@@ -162,6 +162,14 @@ pub fn is_identity_refused(dir: &Path) -> bool {
     dir.join(REFUSED_MARK).exists()
 }
 
+/// Whether the identity in `dir` was provisioned with a serial number. Apple
+/// turns down new sign-ins under nearly all that were not (-29004), and adding
+/// one afterwards does not help. False if there is no identity there.
+pub fn identity_has_serial(dir: &Path) -> bool {
+    plist::from_file::<_, plist::Dictionary>(dir.join("state.plist"))
+        .is_ok_and(|state| state.contains_key("serial"))
+}
+
 /// The anisette configuration an account signs through.
 pub fn anisette_config(account: &plume_store::GsaAccount) -> plume_core::AnisetteConfiguration {
     anisette_config_for(account.anisette_profile(), account.identity_group())
