@@ -113,7 +113,7 @@ fn pick_identity(
             // number, as a device its other accounts never signed in on.
             !refused.contains(identity)
                 && !defaults::is_identity_refused(&dir)
-                && defaults::identity_has_serial(&dir)
+                && defaults::identity_has_current_serial(&dir)
         })
         .unwrap_or_else(|| {
             defaults::unused_identity_in(data, Some(profile), store.identity_for_new_sign_in())
@@ -546,12 +546,12 @@ mod tests {
     #[test]
     fn a_shared_identity_is_used_until_apple_refuses_it() {
         let data = std::env::temp_dir().join(format!("plume_identities_{}", uuid::Uuid::new_v4()));
-        let on_disk = |identity: u32, serial: bool| {
+        let on_disk = |identity: u32, serial: Option<&str>| {
             let dir = defaults::anisette_dir(&data, Some("mac"), Some(identity));
             std::fs::create_dir_all(&dir).unwrap();
             let mut state = plist::Dictionary::new();
-            if serial {
-                state.insert("serial".to_string(), "C02000000000".into());
+            if let Some(serial) = serial {
+                state.insert("serial".to_string(), serial.into());
             }
             plist::to_file_xml(dir.join("state.plist"), &state).unwrap();
         };
@@ -560,9 +560,15 @@ mod tests {
         let mut network = store.network().clone();
         network.accounts_per_identity = 3;
         store.set_network_sync(network).unwrap();
-        // Three identities in use: one without its files, one from before they
-        // had a serial number, and one Apple takes.
-        for (email, identity) in [("a@x.com", 0), ("b@x.com", 1), ("c@x.com", 2)] {
+        // Four identities in use: one without its files, one from before they
+        // had a serial number, one with a number Apple has blocked, and one
+        // Apple takes.
+        for (email, identity) in [
+            ("a@x.com", 0),
+            ("b@x.com", 1),
+            ("c@x.com", 2),
+            ("d@x.com", 3),
+        ] {
             let mut account = GsaAccount::new(
                 email.to_string(),
                 String::new(),
@@ -574,19 +580,20 @@ mod tests {
             account.set_identity_group(Some(identity));
             store.accounts_add_sync(account).unwrap();
         }
-        on_disk(1, false);
-        on_disk(2, true);
-        on_disk(3, true);
+        on_disk(1, None);
+        on_disk(2, Some("C02000000000"));
+        on_disk(3, Some(plume_core::ANISETTE_SERIAL));
+        on_disk(4, Some(plume_core::ANISETTE_SERIAL));
 
         let pick = |refused: &[u32]| pick_identity(&store, &data, "mac", "new@x.com", refused);
-        assert_eq!(pick(&[]), 2);
-        // 3 is on disk but nobody's: a sign-in that failed left it.
-        assert_eq!(pick(&[2]), 4);
+        assert_eq!(pick(&[]), 3);
+        // 4 is on disk but nobody's: a sign-in that failed left it.
+        assert_eq!(pick(&[3]), 5);
 
         // The next sign-in, or the program started again, still knows.
-        let dir = defaults::anisette_dir(&data, Some("mac"), Some(2));
+        let dir = defaults::anisette_dir(&data, Some("mac"), Some(3));
         defaults::mark_identity_refused(&dir).unwrap();
-        assert_eq!(pick(&[]), 4);
+        assert_eq!(pick(&[]), 5);
 
         std::fs::remove_dir_all(&data).ok();
     }

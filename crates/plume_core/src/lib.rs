@@ -4,6 +4,7 @@ mod utils;
 
 pub use apple_codesign::{AppleCodesignError, SettingsScope, SigningSettings, UnifiedSigner};
 
+pub use omnisette::remote_anisette_v3::SERIAL as ANISETTE_SERIAL;
 pub use omnisette::{
     AnisetteConfiguration, MAC_ANISETTE_URL_V3, WINDOWS_ANISETTE_URL_V3, WINDOWS_CLIENT_INFO,
 };

@@ -97,7 +97,7 @@ pub struct AnisetteState {
     adi_pb: Option<Vec<u8>>,
     /// The serial number the identity was provisioned with, sent along with
     /// every request made as it. None for one made before there was any. The app
-    /// looks for this key by name (`identity_has_serial`).
+    /// looks for this key by name (`identity_has_current_serial`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     serial: Option<String>,
 }
@@ -105,9 +105,13 @@ pub struct AnisetteState {
 /// The Mac serial number new identities are provisioned with.
 ///
 /// Apple refuses nearly every identity provisioned without one at its first
-/// sign-in (-29004, "possible environment mismatch"), since December 2026. This
-/// is the placeholder iloader, SideInstaller and others use, no real Mac's.
-const SERIAL: &str = "C02000000000";
+/// sign-in (-29004, "possible environment mismatch"), since December 2026. Since
+/// 1 January 2027 it also turns away every sign-in sent with "0" or with
+/// C02000000000, the placeholder iloader, SideInstaller and others shared:
+/// -20970, "Your account information was entered incorrectly", whatever the
+/// account. So this one is our own. It is no real Mac's, as Apple uses neither
+/// I nor O in a serial number.
+pub const SERIAL: &str = "C02IMPACTOR0";
 
 impl Default for AnisetteState {
     fn default() -> Self {
