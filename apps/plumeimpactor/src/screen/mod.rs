@@ -989,6 +989,20 @@ impl Impactor {
                         settings::Message::ImportAccounts => {
                             Task::done(Message::Transfer(transfer::Message::ShowImport))
                         }
+                        settings::Message::CopyAll => {
+                            let mut emails: Vec<String> = self
+                                .account_store
+                                .as_ref()
+                                .map(|store| store.accounts().keys().cloned().collect())
+                                .unwrap_or_default();
+                            if emails.is_empty() {
+                                return Task::none();
+                            }
+                            // In the order of the list on screen.
+                            emails.sort();
+                            screen.set_copied_all(emails.len());
+                            iced::clipboard::write(emails.join("\r\n"))
+                        }
                         settings::Message::CopySignInNeeded => {
                             let emails = self
                                 .account_store

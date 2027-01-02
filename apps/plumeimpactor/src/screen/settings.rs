@@ -98,6 +98,8 @@ pub enum Message {
     ShowBulkAdd,
     ExportAccounts,
     ImportAccounts,
+    /// Put the address of every account on the clipboard, one per line.
+    CopyAll,
     /// Put the addresses of the accounts marked "sign in again" on the
     /// clipboard, one per line.
     CopySignInNeeded,
@@ -147,6 +149,8 @@ pub struct SettingsScreen {
     /// How many addresses the copy button last put on the clipboard; the
     /// button says so while that is still the number marked.
     copied_sign_in: Option<usize>,
+    /// The same for the button that copies every account.
+    copied_all: Option<usize>,
 }
 
 impl SettingsScreen {
@@ -164,11 +168,16 @@ impl SettingsScreen {
             install_parallel_draft: None,
             accounts_per_identity_draft: None,
             copied_sign_in: None,
+            copied_all: None,
         }
     }
 
     pub fn set_copied_sign_in(&mut self, count: usize) {
         self.copied_sign_in = Some(count);
+    }
+
+    pub fn set_copied_all(&mut self, count: usize) {
+        self.copied_all = Some(count);
     }
 
     pub fn tab(&self) -> Tab {
@@ -480,7 +489,7 @@ impl SettingsScreen {
             .is_some_and(|account| store.account_is_marked_full(account.email()));
 
         content = content.push(self.view_account_buttons(selected_index, selected_marked));
-        content = content.push(self.view_transfer_buttons(!accounts.is_empty()));
+        content = content.push(self.view_transfer_buttons(accounts.len()));
         let sign_in_needed = store.accounts_needing_sign_in();
         if sign_in_needed > 0 {
             content = content.push(self.view_sign_in_needed(
@@ -643,8 +652,15 @@ impl SettingsScreen {
             .into()
     }
 
-    /// Carrying accounts to and from another computer; see [`crate::transfer`].
-    fn view_transfer_buttons(&self, has_accounts: bool) -> Element<'_, Message> {
+    /// Carrying accounts to and from another computer (see
+    /// [`crate::transfer`]), and copying the addresses of all `count` of them.
+    fn view_transfer_buttons(&self, count: usize) -> Element<'_, Message> {
+        let has_accounts = count > 0;
+        let copy_label = if has_accounts && self.copied_all == Some(count) {
+            t!("settings_accounts_copied", count = count)
+        } else {
+            t!("settings_copy_all_accounts", count = count)
+        };
         let action = |icon: &'static str, label: String, message: Option<Message>| {
             button(appearance::icon_text(icon, label.into(), None))
                 .on_press_maybe(message)
@@ -662,6 +678,11 @@ impl SettingsScreen {
                 appearance::DOWNLOAD,
                 t!("settings_import_accounts").to_string(),
                 Some(Message::ImportAccounts)
+            ),
+            action(
+                appearance::FILE,
+                copy_label.to_string(),
+                has_accounts.then_some(Message::CopyAll)
             ),
         ]
         .spacing(appearance::THEME_PADDING)
